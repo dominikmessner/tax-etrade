@@ -7,6 +7,7 @@ launches, which is enough to exercise the failure paths.
 
 from datetime import date
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pandas as pd
@@ -142,3 +143,62 @@ class TestMergeWithOlderOrders:
 
         assert list(merged["Order Date"]) == ["garbage", "03/01/2025"]
         assert "unreadable Order Date" in capsys.readouterr().out
+
+
+class FakePage:
+    """Just enough of a Playwright Page for wait_for_relogin."""
+
+    def __init__(self, urls: list[str]) -> None:
+        self._urls = urls
+        self.url = urls[0]
+        self.saved_to: str | None = None
+        self.context = self
+
+    def wait_for_timeout(self, _ms: int) -> None:
+        if len(self._urls) > 1:
+            self._urls.pop(0)
+        self.url = self._urls[0]
+
+    def goto(self, url: str) -> None:
+        self.url = url
+
+    def wait_for_url(self, predicate: object, timeout: int) -> None:
+        assert callable(predicate)
+        if not predicate(self.url):
+            raise TimeoutError
+
+    def wait_for(self, timeout: int) -> None:
+        pass
+
+    def storage_state(self, path: str) -> None:
+        self.saved_to = path
+
+
+def _ready(page: Any) -> Any:
+    return page
+
+
+class TestWaitForRelogin:
+    def test_is_logged_out(self) -> None:
+        page: Any = FakePage(["https://us.etrade.com/etx/pxy/login"])
+        assert etrade_common.is_logged_out(page)
+
+    def test_resumes_and_saves_session_after_login(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(etrade_common, "RELOGIN_SETTLE_SECONDS", 0)
+        page: Any = FakePage(
+            [
+                "https://us.etrade.com/etx/pxy/login",
+                "https://us.etrade.com/etx/pxy/login",
+                "https://us.etrade.com/etx/pxy/my-account",
+            ]
+        )
+        etrade_common.wait_for_relogin(page, "orders", _ready)
+        assert page.url.endswith("orders")
+        assert page.saved_to == str(etrade_common.SESSION_FILE)
+
+    def test_times_out_without_login(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(etrade_common, "RELOGIN_TIMEOUT_SECONDS", 0)
+        page: Any = FakePage(["https://us.etrade.com/etx/pxy/login"])
+        with pytest.raises(SessionError, match="No login within"):
+            etrade_common.wait_for_relogin(page, "orders", _ready)
+        assert page.saved_to is None

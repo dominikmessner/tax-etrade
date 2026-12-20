@@ -15,16 +15,21 @@ import pandas as pd
 from playwright.sync_api import Locator, Page
 
 from .etrade_common import (
+    MAX_RELOGINS,
     DownloadError,
+    SessionError,
     apply_history_filter,
     click_view_all,
+    is_logged_out,
     run_download,
     stockplan_page,
+    wait_for_relogin,
 )
 
 OUTPUT_DIR = Path("input/orders")
 OUTPUT_FILE = OUTPUT_DIR / "orders.xlsx"
 
+YEAR_FILTER_SELECTOR = '[data-test-id="orders.year"]'
 ORDER_HISTORY_SELECTOR = 'div[data-test-id="orders.ordertbl.odrhistoryexpand"]'
 DETAIL_TIMEOUT_MS = 5_000
 
@@ -173,56 +178,89 @@ def _print_table_diagnostics(page: Page, skipped: list[str]) -> None:
         print(f"    page says: {no_records.first.inner_text().strip()[:120]!r}")
 
 
-def download_orders() -> None:
-    with stockplan_page(
-        "orders", ready=lambda p: p.locator('[data-test-id="orders.year"]')
-    ) as page:
-        start = apply_history_filter(
-            page,
-            year_dropdown=page.locator('[data-test-id="orders.year"]'),
-        )
-        click_view_all(page)
+def _ready(page: Page) -> Locator:
+    return page.locator(YEAR_FILTER_SELECTOR)
 
-        print("Scraping table data...")
-        table = _orders_table(page)
-        if table.count() == 0:
-            _print_table_diagnostics(page, [])
-            raise DownloadError("orders table not found; see the diagnostics above")
-        cols = _column_indices(table)
-        min_cells = max(cols.values()) + 1
-        rows = table.locator(":scope > tbody > tr").all()
+
+def _load_rows(page: Page) -> tuple[date, dict[str, int], list[Locator]]:
+    """
+    Apply the full-history filter, expand the table and return the filter's
+    start date, the column positions and the table's body rows.
+    """
+    start = apply_history_filter(page, year_dropdown=page.locator(YEAR_FILTER_SELECTOR))
+    click_view_all(page)
+
+    print("Scraping table data...")
+    table = _orders_table(page)
+    if table.count() == 0:
+        _print_table_diagnostics(page, [])
+        raise DownloadError("orders table not found; see the diagnostics above")
+    cols = _column_indices(table)
+    return start, cols, table.locator(":scope > tbody > tr").all()
+
+
+def _read_row(
+    row: Locator, i: int, cols: dict[str, int], page: Page, skipped: list[str]
+) -> dict[str, str] | None:
+    """Read one order row including its execution date; None if it is not a data row."""
+    cells = row.locator("td").all()
+    if len(cells) < max(cols.values()) + 1:
+        skipped.append(f"row {i + 1}: {len(cells)} cells, {row.inner_text()[:80]!r}")
+        return None
+
+    benefit_type = cells[cols[COL_BENEFIT_TYPE]].inner_text().strip()
+    order_date = cells[cols[COL_ORDER_DATE]].inner_text().strip()
+    sold_qty = cells[cols[COL_SOLD_QTY]].inner_text().strip()
+    exec_price = cells[cols[COL_EXEC_PRICE]].inner_text().strip()
+
+    print(f"  Row {i + 1}: {benefit_type} {order_date} qty={sold_qty} — fetching execution date...")
+    execution_date = _get_execution_date(row, order_date, page)
+    if execution_date != order_date:
+        print(f"    Order Date: {order_date}  →  Execution Date: {execution_date}")
+
+    return {
+        "Execution Date": execution_date,
+        "Order Date": order_date,
+        "Sold Qty.": sold_qty,
+        "Execution Price": exec_price,
+        "Benefit Type": benefit_type,
+    }
+
+
+def download_orders() -> None:
+    with stockplan_page("orders", ready=_ready) as page:
+        start, cols, rows = _load_rows(page)
         print(f"Found {len(rows)} rows.")
 
-        data = []
+        data: list[dict[str, str]] = []
         skipped: list[str] = []
-        for i, row in enumerate(rows):
-            cells = row.locator("td").all()
-            if len(cells) < min_cells:
-                skipped.append(f"row {i + 1}: {len(cells)} cells, {row.inner_text()[:80]!r}")
-                continue
-
-            benefit_type = cells[cols[COL_BENEFIT_TYPE]].inner_text().strip()
-            order_date = cells[cols[COL_ORDER_DATE]].inner_text().strip()
-            sold_qty = cells[cols[COL_SOLD_QTY]].inner_text().strip()
-            exec_price = cells[cols[COL_EXEC_PRICE]].inner_text().strip()
-
-            print(
-                f"  Row {i + 1}: {benefit_type} {order_date} qty={sold_qty} "
-                "— fetching execution date..."
-            )
-            execution_date = _get_execution_date(row, order_date, page)
-            if execution_date != order_date:
-                print(f"    Order Date: {order_date}  →  Execution Date: {execution_date}")
-
-            data.append(
-                {
-                    "Execution Date": execution_date,
-                    "Order Date": order_date,
-                    "Sold Qty.": sold_qty,
-                    "Execution Price": exec_price,
-                    "Benefit Type": benefit_type,
-                }
-            )
+        relogins = 0
+        i = 0
+        while i < len(rows):
+            record = None if is_logged_out(page) else _read_row(rows[i], i, cols, page, skipped)
+            # A logout mid-row makes the lookup fall back to the order date, so the
+            # record is discarded and the row read again after the user logs back in.
+            if is_logged_out(page):
+                relogins += 1
+                if relogins > MAX_RELOGINS:
+                    raise SessionError(
+                        f"E-Trade ended the session {relogins} times; giving up after "
+                        f"{len(data)} orders. {OUTPUT_FILE} was left unchanged."
+                    )
+                wait_for_relogin(page, "orders", _ready)
+                total = len(rows)
+                start, cols, rows = _load_rows(page)
+                if len(rows) != total:
+                    raise DownloadError(
+                        f"order list changed after re-login ({total} -> {len(rows)} rows); "
+                        f"{OUTPUT_FILE} was left unchanged, please run the download again."
+                    )
+                if skipped and skipped[-1].startswith(f"row {i + 1}:"):
+                    skipped.pop()
+                continue  # retry the same row
+            if record is not None:
+                data.append(record)
+            i += 1
 
         print(f"Extracted {len(data)} records.")
         if not data:
