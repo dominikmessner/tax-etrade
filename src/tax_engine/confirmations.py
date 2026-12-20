@@ -16,7 +16,7 @@ import re
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -29,6 +29,16 @@ from .rsu_parser import parse_rsu_pdf
 
 # "RSU_Confirmation_2021-05-15_50708666.pdf" -> "2021-05-15"
 _FILE_DATE = re.compile(r"_(\d{4}-\d{2}-\d{2})_\d+$")
+
+# A confirmation can be dated a few days after its event (e.g. on settlement),
+# so PDFs dated up to this many days later are fetched and read too. Matching
+# uses the date printed inside the PDF, so a wider window cannot mismatch.
+CONFIRMATION_LAG_DAYS = 7
+
+
+def with_lag(dates: set[date]) -> set[date]:
+    """``dates`` plus the following CONFIRMATION_LAG_DAYS days of each."""
+    return {d + timedelta(days=n) for d in dates for n in range(CONFIRMATION_LAG_DAYS + 1)}
 
 
 @dataclass(frozen=True)
@@ -134,7 +144,7 @@ def _candidate_pdfs(folder: Path, dates: set[date]) -> list[Path]:
     """PDFs in ``folder`` that may confirm an event on one of ``dates``."""
     if not folder.is_dir():
         return []
-    wanted = {d.isoformat() for d in dates}
+    wanted = {d.isoformat() for d in with_lag(dates)}
     candidates = []
     for path in sorted(folder.glob("*.pdf")):
         match = _FILE_DATE.search(path.stem)
@@ -202,7 +212,12 @@ def dates_by_type(events: list[StockEvent]) -> dict[EventType, set[date]]:
 
 
 def download_missing(missing: dict[EventType, set[date]], input_dir: Path) -> None:
-    """Fetch the confirmations dated on the missing dates; report but survive failures."""
+    """
+    Fetch the confirmations dated on (or shortly after) the missing dates.
+
+    The PDFs are optional evidence, so any failure, including a browser or
+    network error, is reported and the bundle cites the workbook rows instead.
+    """
     from .etrade_common import DownloadError, SessionError, download_confirmations
 
     for event_type, dates in missing.items():
@@ -214,13 +229,19 @@ def download_missing(missing: dict[EventType, set[date]], input_dir: Path) -> No
                 output_dir=input_dir / kind.folder,
                 filename_prefix=kind.filename_prefix,
                 label=kind.label,
-                dates=dates,
+                dates=with_lag(dates),
             )
         except SessionError as e:
             print(f"  {e}\n  The bundle cites the workbook rows instead.")
             return  # every further step would need the same login
         except DownloadError as e:
             print(f"  {kind.label} confirmations: {e}")
+        except Exception as e:  # noqa: BLE001 - optional evidence must not stop the report
+            print(
+                f"  {kind.label} confirmations could not be downloaded "
+                f"({type(e).__name__}: {e}).\n  The bundle cites the workbook rows instead."
+            )
+            return  # a broken browser or connection would fail the next kind too
 
 
 def _ask(question: str) -> bool:

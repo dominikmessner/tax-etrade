@@ -23,8 +23,10 @@ from tax_engine.confirmations import (
 from tax_engine.evidence import build_evidence_index
 from tax_engine.loaders import (
     ESPP_FILE,
+    RSU_DIR,
     RSU_SHEET,
     InputDataError,
+    has_rsu_sheet,
     load_rsu_events_for,
     load_rsu_events_from_benefit_history,
 )
@@ -92,11 +94,66 @@ class TestRsuFromBenefitHistory:
         with pytest.raises(InputDataError, match="no taxable gain"):
             load_rsu_events_from_benefit_history(path)
 
-    def test_gain_that_is_not_whole_cents_per_share_fails(self, tmp_path: Path) -> None:
+    def test_gain_no_whole_cent_price_explains_fails(self, tmp_path: Path) -> None:
+        # 33.33 * 3 = 99.99 and 33.34 * 3 = 100.02: neither rounds to 100.00.
         path = tmp_path / "BenefitHistory.xlsx"
         _write_workbook(path, _vest_rows(1, 1, "05/15/2021", 3.0, 100.00))
-        with pytest.raises(InputDataError, match="not a market value in whole cents"):
+        with pytest.raises(InputDataError, match="no whole-cent market value"):
             load_rsu_events_from_benefit_history(path)
+
+    def test_fractional_release_uses_the_price_that_rounds_to_the_gain(
+        self, tmp_path: Path
+    ) -> None:
+        # 10.5 * 46.67 = 490.035, which the workbook rounds to 490.04.
+        path = tmp_path / "BenefitHistory.xlsx"
+        _write_workbook(path, _vest_rows(1, 1, "05/15/2021", 10.5, 490.04))
+
+        (event,) = load_rsu_events_from_benefit_history(path) or []
+
+        assert event.price_usd == Decimal("46.67")
+
+    def test_blank_vest_period_pairs_the_tax_row_below(self, tmp_path: Path) -> None:
+        rows = _vest_rows(1, 1, "05/15/2021", 10.0, 500.00) + _vest_rows(
+            1, 2, "08/15/2021", 10.0, 600.00
+        )
+        for row in rows:
+            row["Vest Period"] = None
+        path = tmp_path / "BenefitHistory.xlsx"
+        _write_workbook(path, rows)
+
+        events = load_rsu_events_from_benefit_history(path) or []
+
+        assert [(e.price_usd, e.source_extra_rows) for e in events] == [
+            (Decimal("50.00"), (4,)),
+            (Decimal("60.00"), (6,)),
+        ]
+
+    def test_pdfs_the_workbook_does_not_list_fail(self, tmp_path: Path) -> None:
+        _write_workbook(tmp_path / ESPP_FILE, _vest_rows(1, 1, "05/15/2021", 63.0, 2940.84))
+        rsu = tmp_path / RSU_DIR
+        rsu.mkdir()
+        (rsu / "RSU_Confirmation_2021-05-15_1.pdf").write_bytes(b"%PDF")
+        (rsu / "RSU_Confirmation_2026-03-05_2.pdf").write_bytes(b"%PDF")
+
+        with pytest.raises(InputDataError, match="2026-03-05"):
+            load_rsu_events_for(tmp_path)
+
+    def test_pdfs_the_workbook_lists_pass(self, tmp_path: Path) -> None:
+        _write_workbook(tmp_path / ESPP_FILE, _vest_rows(1, 1, "05/15/2021", 63.0, 2940.84))
+        rsu = tmp_path / RSU_DIR
+        rsu.mkdir()
+        (rsu / "RSU_Confirmation_2021-05-15_1.pdf").write_bytes(b"%PDF")
+
+        assert len(load_rsu_events_for(tmp_path)) == 1
+
+    def test_has_rsu_sheet(self, tmp_path: Path) -> None:
+        assert not has_rsu_sheet(tmp_path / "nope.xlsx")
+        with_sheet = tmp_path / "with.xlsx"
+        _write_workbook(with_sheet, [])
+        assert has_rsu_sheet(with_sheet)
+        without = tmp_path / "without.xlsx"
+        pd.DataFrame([{"Record Type": "Purchase"}]).to_excel(without, sheet_name="ESPP")
+        assert not has_rsu_sheet(without)
 
     def test_missing_sheet_or_file_returns_none(self, tmp_path: Path) -> None:
         assert load_rsu_events_from_benefit_history(tmp_path / "nope.xlsx") is None
@@ -169,6 +226,19 @@ class TestEvidenceAcrossSheets:
         assert index.citation_for(vest).startswith(rsu.number)
         assert index.citation_for(buy).startswith(espp.number)
 
+    def test_purchase_without_sheet_does_not_cite_the_rsu_sheet(self) -> None:
+        # The ESPP sheet fell back to the first sheet: source_sheet is None.
+        buy = dataclasses.replace(_workbook_buy(date(2025, 6, 5)), source_sheet=None)
+        engine = TaxEngine()
+        engine.process_all([_workbook_vest(date(2025, 5, 15)), buy])
+
+        index = build_evidence_index(engine.processed_events, 2025)
+
+        rsu = index.by_path(WORKBOOK, RSU_SHEET)
+        no_sheet = index.by_path(WORKBOOK, None)
+        assert rsu is not None and no_sheet is not None and rsu.number != no_sheet.number
+        assert index.number_for(engine.processed_events[1]) == no_sheet.number
+
 
 def test_parse_espp_text() -> None:
     text = (
@@ -225,6 +295,20 @@ class TestAttachConfirmations:
 
         assert event.source_document == WORKBOOK
         assert "citing the workbook" in capsys.readouterr().out
+
+    def test_pdf_dated_after_the_event_is_matched(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        # Confirmation filed on the settlement day, one day after the purchase.
+        folder = tmp_path / confirmations.KINDS[EventType.BUY].folder
+        folder.mkdir(parents=True)
+        (folder / "ESPP_Confirmation_2025-06-06_7.pdf").write_bytes(b"%PDF")
+        facts = ConfirmationFacts(date(2025, 6, 5), Decimal("10"), Decimal("40"))
+        kind = dataclasses.replace(confirmations.KINDS[EventType.BUY], parse=lambda _p: facts)
+        monkeypatch.setitem(confirmations.KINDS, EventType.BUY, kind)
+        event = _workbook_buy(date(2025, 6, 5))
+
+        assert attach_confirmations([event], tmp_path) == 1
 
     def test_without_pdfs_nothing_changes(self, tmp_path: Path) -> None:
         event = _workbook_vest(date(2025, 5, 15))
@@ -284,3 +368,26 @@ class TestOfferConfirmationDownload:
         monkeypatch.setattr(confirmations, "download_missing", lambda *args: calls.append(args))
         offer_confirmation_download(self._processed(), 2025, tmp_path, fetch=None)
         assert len(calls) == 1
+
+
+class TestDownloadMissing:
+    def test_requests_the_days_after_each_date_too(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        requested: list[set[date]] = []
+        monkeypatch.setattr(
+            "tax_engine.etrade_common.download_confirmations",
+            lambda **kwargs: requested.append(kwargs["dates"]),
+        )
+        confirmations.download_missing({EventType.BUY: {date(2025, 6, 30)}}, tmp_path)
+        assert date(2025, 6, 30) in requested[0] and date(2025, 7, 1) in requested[0]
+
+    def test_browser_error_is_reported_not_raised(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        def fail(**_kwargs: object) -> None:
+            raise TimeoutError("Timeout 30000ms exceeded")
+
+        monkeypatch.setattr("tax_engine.etrade_common.download_confirmations", fail)
+        confirmations.download_missing({EventType.VEST: {date(2025, 5, 15)}}, tmp_path)
+        assert "cites the workbook rows instead" in capsys.readouterr().out

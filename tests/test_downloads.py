@@ -64,7 +64,8 @@ class TestMissingSession:
         with patch.object(download_all, "login"):
             assert download_all.main() == 1
         out = capsys.readouterr().out
-        assert "Completed with 3 failed step(s)" in out
+        # No workbook on disk, so the RSU confirmations step runs (and fails) too.
+        assert "Completed with 4 failed step(s)" in out
         assert "All tasks completed" not in out
 
 
@@ -93,6 +94,24 @@ class TestDownloadAll:
             assert download_all.main() == 1
         assert ran == ["A", "B"]
         assert "A failed: boom" in capsys.readouterr().out
+
+    def test_rsu_pdfs_skipped_when_the_workbook_has_releases(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(download_all, "has_rsu_sheet", lambda _path: True)
+        monkeypatch.setattr(
+            download_all, "download_rsu_confirmations", lambda: pytest.fail("must not download")
+        )
+        download_all.download_rsu_if_not_in_workbook()
+
+    def test_rsu_pdfs_downloaded_without_the_rsu_sheet(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[bool] = []
+        monkeypatch.setattr(download_all, "has_rsu_sheet", lambda _path: False)
+        monkeypatch.setattr(download_all, "download_rsu_confirmations", lambda: calls.append(True))
+        download_all.download_rsu_if_not_in_workbook()
+        assert calls == [True]
 
     def test_login_failure_exits_nonzero(self) -> None:
         with patch.object(download_all, "login", side_effect=RuntimeError("no browser")):

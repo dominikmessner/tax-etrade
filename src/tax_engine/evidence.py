@@ -20,6 +20,9 @@ from pathlib import Path
 
 from .models import EventType, ProcessedEvent
 
+# by_path's default: any sheet of the workbook (None means "no sheet").
+ANY_SHEET = object()
+
 # Documents that hold many transactions (one row per transaction) rather than one.
 TABULAR_SUFFIXES = {".xlsx", ".xls", ".csv"}
 
@@ -109,19 +112,21 @@ class EvidenceIndex:
     missing: list[str] = field(default_factory=list)  # referenced but not on disk
     undocumented_events: int = 0  # events with no source document at all
 
-    def by_path(self, path: str, sheet: str | None = None) -> EvidenceDocument | None:
+    def by_path(self, path: str, sheet: object = ANY_SHEET) -> EvidenceDocument | None:
         """
         The document for ``path``. A workbook cited from several sheets is one
-        document per sheet; pass ``sheet`` to pick one (else the first is returned).
+        document per sheet; pass ``sheet`` to pick one, matched exactly (None
+        picks the document cited without a sheet). Without it the first is
+        returned.
         """
         for doc in self.documents:
-            if doc.path == path and (sheet is None or doc.sheet == sheet):
+            if doc.path == path and (sheet is ANY_SHEET or doc.sheet == sheet):
                 return doc
         return None
 
     def number_for(self, event_or_path: "ProcessedEvent | str | None") -> str:
         """Beleg-Nr. for an event's document, or "" if it has none."""
-        sheet = None
+        sheet: object = ANY_SHEET
         path = event_or_path
         if isinstance(event_or_path, ProcessedEvent):
             path = event_or_path.event.source_document
