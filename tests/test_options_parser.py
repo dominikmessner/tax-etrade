@@ -12,8 +12,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from tax_engine.loaders import InputDataError, load_options_stock_events
-from tax_engine.models import EventType
+from tax_engine.loaders import load_options_stock_events
+from tax_engine.models import EventType, InputDataError
 from tax_engine.options_parser import load_options_events, parse_options_pdf
 
 # =============================================================================

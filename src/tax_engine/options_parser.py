@@ -33,7 +33,9 @@ class OptionsExercise:
     source_file: str  # file name only, e.g. "cash_exercise.pdf"
     source_path: str = ""  # path relative to the project root, for the evidence bundle
 
-    def _exercise_details(self) -> tuple[object, ...]:
+    @property
+    def details(self) -> tuple[object, ...]:
+        """What the exercise did, without the order number or the file it came from."""
         return (
             self.exercise_date,
             self.exercise_type,
@@ -159,7 +161,6 @@ def load_options_events(options_dir: Path = Path("input/options")) -> list["Opti
 
     print(f"Found {len(pdf_files)} options confirmation PDF(s).")
 
-    exercises: list[OptionsExercise] = []
     seen: dict[str, OptionsExercise] = {}
     by_details: dict[tuple[object, ...], OptionsExercise] = {}
     for pdf_path in pdf_files:
@@ -167,10 +168,10 @@ def load_options_events(options_dir: Path = Path("input/options")) -> list["Opti
         if result:
             # Without an order number, only identical files prove a duplicate.
             key = result.order_number or "pdf:" + hashlib.sha256(pdf_path.read_bytes()).hexdigest()
-            details = result._exercise_details()
+            details = result.details
             previous = seen.get(key)
             if previous is not None:
-                if previous._exercise_details() != details:
+                if previous.details != details:
                     raise InputDataError(
                         f"Conflicting confirmations for options order {result.order_number}: "
                         f"{previous.source_file} and {pdf_path.name}. Check both before filing."
@@ -189,7 +190,6 @@ def load_options_events(options_dir: Path = Path("input/options")) -> list["Opti
                 )
             seen[key] = result
             by_details[details] = result
-            exercises.append(result)
             print(
                 f"  {result.exercise_date} | {result.exercise_type} | "
                 f"{result.shares_exercised} shares | FMV ${result.fmv_usd} | "
@@ -198,5 +198,4 @@ def load_options_events(options_dir: Path = Path("input/options")) -> list["Opti
         else:
             print(f"  Warning: Failed to parse {pdf_path.name}")
 
-    exercises.sort(key=lambda e: e.exercise_date)
-    return exercises
+    return sorted(seen.values(), key=lambda e: e.exercise_date)

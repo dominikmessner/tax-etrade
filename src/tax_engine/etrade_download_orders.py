@@ -34,12 +34,18 @@ EXECUTED = "Order Executed"
 EXECUTED_STATUSES = {"settled", "executed", "filled", "partially filled", "partially executed"}
 
 
-def _decimal(raw: object, what: str, trade_id: object) -> Decimal:
+def _maybe_decimal(raw: object) -> Decimal | None:
+    """The finite number in ``raw``, or None for "--", NaN and the like."""
     try:
         value = Decimal(str(raw))
     except InvalidOperation:
-        value = Decimal("NaN")
-    if not value.is_finite():
+        return None
+    return value if value.is_finite() else None
+
+
+def _decimal(raw: object, what: str, trade_id: object) -> Decimal:
+    value = _maybe_decimal(raw)
+    if value is None:
         raise DownloadError(f"order {trade_id}: unreadable {what} {raw!r}")
     return value
 
@@ -73,12 +79,9 @@ def orders_from_api(records: list[dict[str, Any]]) -> list[dict[str, str]]:
         if not fills:
             status = order.get("status")
             raw_price = order.get("executedPrice")
-            try:
-                price = Decimal(str(raw_price))
-            except InvalidOperation:
-                price = Decimal(0)
+            price = _maybe_decimal(raw_price)
             if str(status).strip().lower() in EXECUTED_STATUSES or (
-                price.is_finite() and price > 0
+                price is not None and price > 0
             ):
                 raise DownloadError(
                     f"order {trade_id}: no executions in order history despite status "

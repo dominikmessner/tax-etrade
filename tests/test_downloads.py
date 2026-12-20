@@ -394,8 +394,8 @@ class TestConfirmationFiles:
         assert etrade_common.parse_api_date(raw) == expected
 
 
-@pytest.mark.parametrize("timeouts", [1, 3])
-def test_pdf_timeout_retries_and_continues(tmp_path: Path, timeouts: int) -> None:
+def _two_confirmations() -> tuple[date, dict[str, str], dict[str, Any]]:
+    """What fetch_history returns for two RSU confirmations on 2025-05-15."""
     data = {
         "confirmation": {
             "confirmations": [
@@ -403,7 +403,12 @@ def test_pdf_timeout_retries_and_continues(tmp_path: Path, timeouts: int) -> Non
             ]
         }
     }
-    history = (date(2025, 1, 1), {"encryptedEmployeeId": "test"}, data)
+    return date(2025, 1, 1), {"encryptedEmployeeId": "test"}, data
+
+
+@pytest.mark.parametrize("timeouts", [1, 3])
+def test_pdf_timeout_retries_and_continues(tmp_path: Path, timeouts: int) -> None:
+    history = _two_confirmations()
     response = Mock(ok=True)
     response.body.return_value = b"%PDF-test"
     with (
@@ -435,14 +440,7 @@ def test_pdf_timeout_retries_and_continues(tmp_path: Path, timeouts: int) -> Non
 
 
 def test_browser_close_stops_pdf_retries_and_remaining_files(tmp_path: Path) -> None:
-    data = {
-        "confirmation": {
-            "confirmations": [
-                {"confirmationDate": "05/15/2025", "confirmationId": str(i)} for i in (1, 2)
-            ]
-        }
-    }
-    history = (date(2025, 1, 1), {"encryptedEmployeeId": "test"}, data)
+    history = _two_confirmations()
     with (
         patch.object(etrade_common, "stockplan_page") as browser,
         patch.object(etrade_common, "fetch_history", return_value=history),
@@ -464,7 +462,6 @@ class FakeLoginBrowser:
     def __init__(self, logs_in: bool) -> None:
         self.logs_in = logs_in
         self.context_kwargs: dict[str, Any] = {}
-        self.url = "https://us.etrade.com/etx/pxy/login"
         self.saved_to: str | None = None
 
     # sync_playwright() context manager and p.chromium.launch()
@@ -502,7 +499,6 @@ class FakeLoginBrowser:
         assert state == "visible"
         if not self.logs_in:
             raise PlaywrightTimeout("not ready")
-        self.url = "https://us.etrade.com/etx/sp/stockplan#/myAccount/benefitHistory"
 
     def storage_state(self, path: str) -> None:
         self.saved_to = path
@@ -538,7 +534,6 @@ class TestLogin:
         session: Path,
     ) -> None:
         fake = FakeLoginBrowser(logs_in=False)
-        fake.url = etrade_login.TARGET_URL  # The login redirect hasn't started yet.
         monkeypatch.setattr(etrade_login, "sync_playwright", fake)
 
         assert etrade_login.main() == 1
