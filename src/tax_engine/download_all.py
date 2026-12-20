@@ -1,5 +1,13 @@
 """
-Run the complete E-Trade download sequence: login, then every data source.
+Run the complete E-Trade download sequence: login, then every data source the
+tax calculation reads.
+
+RSU release and ESPP purchase confirmation PDFs are not part of it: the
+calculation reads those transactions from the Benefit History workbook, and
+building a bundle offers to fetch the PDFs it cites (``tax-download-rsu``
+still downloads all RSU confirmations). The one exception: if the workbook
+has no "Restricted Stock" sheet, the calculation reads RSU releases from the
+PDFs, so they are downloaded too.
 
 Each download step is independent; a failure in one is reported and the
 remaining steps still run.
@@ -13,11 +21,22 @@ from .etrade_download_options import download_options_confirmations
 from .etrade_download_orders import download_orders
 from .etrade_download_rsu import download_rsu_confirmations
 from .etrade_login import login
+from .loaders import DEFAULT_INPUT_DIR, ESPP_FILE, has_rsu_sheet
+
+
+def download_rsu_if_not_in_workbook() -> None:
+    """Fetch the RSU confirmations if the Benefit History cannot supply the releases."""
+    if has_rsu_sheet(DEFAULT_INPUT_DIR / ESPP_FILE):
+        print("RSU releases are in the Benefit History workbook; PDFs not needed.")
+        return
+    print("The Benefit History has no Restricted Stock sheet; downloading RSU confirmations.")
+    download_rsu_confirmations()
+
 
 DOWNLOAD_STEPS: list[tuple[str, Callable[[], None]]] = [
     ("Download ESPP History", download_benefit_history),
+    ("Download RSU Confirmations (if needed)", download_rsu_if_not_in_workbook),
     ("Download Orders History", download_orders),
-    ("Download RSU Confirmations", download_rsu_confirmations),
     ("Download Options Confirmations", download_options_confirmations),
 ]
 

@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from playwright.sync_api import Locator, Page, Request, Response, sync_playwright
 
@@ -47,6 +47,7 @@ PDF_API = "/webapisp/stockplan/pdf/"
 CONFIRMATION_PDFS = {
     "RS": ("getReleaseConfirmation.pdf", "cId"),
     "G": ("getExerciseConfirmation.pdf", "tId"),
+    "P": ("getEsppConfirmation.pdf", "cId"),
 }
 BENEFIT_TYPE_SELECTOR = '[data-test-id="stockplanconf.benefittype"]'
 APPLY_FILTER_SELECTOR = '[data-test-id="Filter applybtn"]'
@@ -313,17 +314,25 @@ def fetch_history(
     return start, request_payload(response.request), data
 
 
+class ConfirmationFile(NamedTuple):
+    """One entry of E-Trade's confirmations list and the file it is saved as."""
+
+    doc_id: str
+    day: date
+    name: str  # {prefix}_{YYYY-MM-DD}_{id}.pdf
+
+
 def confirmation_files(
     confirmations: list[dict[str, Any]], filename_prefix: str
-) -> list[tuple[str, str]]:
+) -> list[ConfirmationFile]:
     """
-    Map each entry of the confirmations API to ``(id, filename)``, where the
-    filename is ``{prefix}_{YYYY-MM-DD}_{id}.pdf``.
+    Map each entry of the confirmations API to the file it is saved as,
+    ``{prefix}_{YYYY-MM-DD}_{id}.pdf``.
 
     Raises DownloadError if an entry has no id or an unreadable date, since a
     silently skipped confirmation is a vest missing from the report.
     """
-    files: list[tuple[str, str]] = []
+    files: list[ConfirmationFile] = []
     for entry in confirmations:
         doc_id = str(entry.get("confirmationId") or "").strip()
         raw_date = entry.get("confirmationDate")
@@ -333,7 +342,9 @@ def confirmation_files(
             day = None
         if not doc_id.isdigit() or day is None:
             raise DownloadError(f"unreadable confirmation entry {entry}")
-        files.append((doc_id, f"{filename_prefix}_{day.isoformat()}_{doc_id}.pdf"))
+        files.append(
+            ConfirmationFile(doc_id, day, f"{filename_prefix}_{day.isoformat()}_{doc_id}.pdf")
+        )
     return files
 
 
@@ -360,16 +371,20 @@ def download_confirmations(
     output_dir: Path,
     filename_prefix: str,
     label: str,
-) -> None:
+    dates: set[date] | None = None,
+) -> list[Path]:
     """
-    Download every confirmation PDF of ``benefit_type`` from the Stock Plan
-    Confirmations page into ``output_dir``.
+    Download the confirmation PDFs of ``benefit_type`` from the Stock Plan
+    Confirmations page into ``output_dir``: all of them, or only those dated
+    on one of ``dates``.
 
     The page's confirmations list gives each document's id, so files are named
     ``{prefix}_{YYYY-MM-DD}_{id}.pdf`` and those already present are skipped
     without contacting E-Trade. Every missing file is attempted; if any fails,
     DownloadError is raised at the end. If E-Trade logs the session out
     part-way, the script waits for the user to log in again and resumes.
+
+    Returns the paths of the selected confirmations, all present on disk.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     section = "stockPlanConfirmations"
@@ -377,7 +392,7 @@ def download_confirmations(
     def ready(p: Page) -> Locator:
         return p.locator(BENEFIT_TYPE_SELECTOR)
 
-    def list_confirmations(page: Page) -> tuple[str, list[tuple[str, str]]]:
+    def list_confirmations(page: Page) -> tuple[str, list[ConfirmationFile]]:
         _, payload, data = fetch_history(
             page,
             api_path=CONFIRMATIONS_API,
@@ -395,10 +410,12 @@ def download_confirmations(
         return employee_id, confirmation_files(listing.get("confirmations") or [], filename_prefix)
 
     with stockplan_page(section, ready=ready) as page:
-        employee_id, files = list_confirmations(page)
-        missing = [(doc_id, name) for doc_id, name in files if not (output_dir / name).exists()]
+        employee_id, listed = list_confirmations(page)
+        files = listed if dates is None else [f for f in listed if f.day in dates]
+        missing = [f for f in files if not (output_dir / f.name).exists()]
+        scope = "" if dates is None else f" ({len(files)} on the requested dates)"
         print(
-            f"E-Trade lists {len(files)} {label} confirmation(s); "
+            f"E-Trade lists {len(listed)} {label} confirmation(s){scope}; "
             f"{len(files) - len(missing)} already downloaded, {len(missing)} to fetch."
         )
 
@@ -406,7 +423,7 @@ def download_confirmations(
         relogins = 0
         i = 0
         while i < len(missing):
-            doc_id, name = missing[i]
+            doc_id, _, name = missing[i]
             if i:
                 time.sleep(REQUEST_DELAY_SECONDS)
             try:
@@ -428,7 +445,7 @@ def download_confirmations(
                 continue  # retry the same file
             i += 1
 
-    stray = unlisted_files(output_dir, filename_prefix, {doc_id for doc_id, _ in files})
+    stray = unlisted_files(output_dir, filename_prefix, {f.doc_id for f in listed})
     if stray:
         names = ", ".join(path.name for path in stray)
         print(
@@ -441,6 +458,7 @@ def download_confirmations(
         raise DownloadError(
             f"{failures} of {len(missing)} {label} confirmation(s) could not be downloaded"
         )
+    return [output_dir / f.name for f in files]
 
 
 def _fetch_pdf(page: Page, url: str, file_path: Path) -> None:

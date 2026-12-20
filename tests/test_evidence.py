@@ -300,7 +300,7 @@ class TestBundle:
     def test_write_index_csv_writes_semicolon_delimited_rows(self, engine_across_years, tmp_path):
         index = build_evidence_index(engine_across_years.processed_events, 2025)
         csv_path = tmp_path / "Belegverzeichnis_2025.csv"
-        filed = {RSU_2023: "B-001_RSU_Confirmation_2023-06-05_1.pdf"}
+        filed = {"B-001": "B-001_RSU_Confirmation_2023-06-05_1.pdf"}
 
         _write_index_csv(csv_path, index, filed)
 

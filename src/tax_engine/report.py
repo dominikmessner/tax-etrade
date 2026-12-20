@@ -6,13 +6,14 @@ console ledger, the yearly summary and the PDF report (or submission bundle).
 """
 
 import argparse
+from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
 
 from .bundle import BundleResult, build_bundle
 from .ecb_rates import prefetch_ecb_rates
 from .evidence import EvidenceIndex, build_evidence_index
-from .models import StockEvent
+from .models import ProcessedEvent, StockEvent
 from .tax_engine import TaxEngine
 
 EXIT_OK = 0
@@ -93,6 +94,7 @@ def run_report(
     output_dir: Path = Path("output"),
     make_zip: bool = True,
     with_evidence: bool = False,
+    before_bundle: Callable[[list[ProcessedEvent], int], None] | None = None,
 ) -> int:
     """
     Run the engine over ``events`` and produce console and PDF/bundle output.
@@ -100,6 +102,9 @@ def run_report(
     Returns a process exit code: non-zero if the requested year has no data or
     the PDF could not be written, so scripts and the menu wrappers can tell
     success from failure.
+
+    ``before_bundle`` runs after the calculation and before the documents are
+    numbered, when a bundle is built; it may point events at better evidence.
     """
     all_years = sorted({e.event_date.year for e in events})
     # When filing a single year, drop everything after it. Processing is
@@ -129,6 +134,9 @@ def run_report(
         else:
             print("No tax data available (no transactions processed)")
         return EXIT_ERROR
+
+    if build_the_bundle and year is not None and before_bundle is not None:
+        before_bundle(engine.processed_events, year)
 
     evidence = (
         build_evidence_index(engine.processed_events, year)

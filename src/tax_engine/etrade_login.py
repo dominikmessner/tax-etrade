@@ -4,6 +4,11 @@ Interactive login to E-Trade.
 Opens a visible browser for the user to log in (including MFA) and stores the
 resulting cookies/local storage in SESSION_FILE for the download scripts.
 
+Every login starts from a clean browser rather than the saved session. Reusing
+the old cookies includes those of E-Trade's bot detection, and once those are
+flagged the login page never finishes loading; a fresh login, like clearing
+cookies in a normal browser, gets new ones.
+
 The browser is launched with a few settings that make it look like a regular
 desktop Chrome rather than an automated one; without them E-Trade's login
 page tends to refuse to load. See the README for the implications.
@@ -13,13 +18,19 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-from .etrade_common import SESSION_FILE, STOCKPLAN_BASE_URL
+from .etrade_common import SESSION_FILE, STOCKPLAN_BASE_URL, SessionError
 
 TARGET_URL = STOCKPLAN_BASE_URL + "benefitHistory"
 LOGIN_TIMEOUT_MS = 300_000  # 5 minutes; MFA can take a while
 
 
 def login() -> None:
+    """
+    Log in interactively and save the session to SESSION_FILE.
+
+    Raises SessionError if no login happens within LOGIN_TIMEOUT_MS; the saved
+    session is then left as it was.
+    """
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=False,
@@ -40,13 +51,8 @@ def login() -> None:
             "timezone_id": "America/New_York",
         }
 
-        # Load existing session if available
-        if SESSION_FILE.exists():
-            print(f"Loading session from {SESSION_FILE}")
-            context = browser.new_context(storage_state=str(SESSION_FILE), **context_options)  # pyright: ignore[reportArgumentType]
-        else:
-            print("Starting new session")
-            context = browser.new_context(**context_options)  # pyright: ignore[reportArgumentType]
+        print("Starting a new session")
+        context = browser.new_context(**context_options)  # pyright: ignore[reportArgumentType]
 
         # Remove webdriver property to avoid detection
         context.add_init_script("""
@@ -84,10 +90,12 @@ def login() -> None:
                     timeout=LOGIN_TIMEOUT_MS,
                 )
                 print("Login detected!")
-            except Exception:
-                print("Timeout or error waiting for login.")
+            except Exception as e:
                 browser.close()
-                return
+                raise SessionError(
+                    f"No login within {LOGIN_TIMEOUT_MS // 60_000} minutes; "
+                    f"{SESSION_FILE} was left unchanged."
+                ) from e
 
         print("Successfully on the Stock Plan page.")
 
@@ -100,5 +108,14 @@ def login() -> None:
         browser.close()
 
 
+def main() -> int:
+    try:
+        login()
+    except Exception as e:
+        print(f"Login failed: {e}")
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    login()
+    raise SystemExit(main())

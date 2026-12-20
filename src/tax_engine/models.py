@@ -57,6 +57,9 @@ class StockEvent:
     source_reference: str = ""
     source_sheet: str | None = None  # worksheet name, for workbook sources
     source_row: int | None = None  # 1-based worksheet row, for workbook sources
+    # Further worksheet rows the event is read from, e.g. the tax row holding an
+    # RSU release's taxable gain next to its vest schedule row.
+    source_extra_rows: tuple[int, ...] = ()
     _fx_rate_resolved: Decimal | None = field(default=None, init=False, repr=False)
 
     def set_resolved_fx_rate(self, rate: Decimal) -> None:

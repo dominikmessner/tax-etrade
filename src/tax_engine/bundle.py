@@ -335,12 +335,13 @@ def _write_index_csv(path: Path, evidence: EvidenceIndex, filed_names: dict[str,
             writer.writerow(
                 [
                     doc.number,
-                    filed_names.get(doc.path, ""),
+                    filed_names.get(doc.number, ""),
                     doc.path,
                     doc.kind,
                     doc.date_range,
                     doc.event_count,
-                    ", ".join(str(r) for r in doc.rows),
+                    (f"sheet '{doc.sheet}': " if doc.sheet and doc.rows else "")
+                    + ", ".join(str(r) for r in doc.rows),
                     doc.role_long,
                 ]
             )
@@ -442,7 +443,7 @@ def build_bundle(
                 target = belege_dir / f"{doc.number}_{_safe_name(source.name)}"
                 shutil.copy2(source, target)
 
-            filed_names[doc.path] = target.name
+            filed_names[doc.number] = target.name
             result.documents.append(target)
 
             separator = scratch / f"{doc.number}_sep.pdf"
