@@ -1,134 +1,123 @@
 """
 Download the sell-order history from E-Trade into input/orders/orders.xlsx.
 
-For every order the detail row is expanded to read the actual execution
-date, which is what the tax engine needs (the order date can be weeks
+Applying the full-history filter on the Orders page makes the page fetch every
+order, including its order history, as JSON; we read the execution date from
+that history, which is what the tax engine needs (the order date can be weeks
 earlier for limit orders).
 """
 
-import contextlib
-import re
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 from playwright.sync_api import Locator, Page
 
-from .etrade_common import (
-    MAX_RELOGINS,
-    DownloadError,
-    SessionError,
-    apply_history_filter,
-    click_view_all,
-    is_logged_out,
-    run_download,
-    stockplan_page,
-    wait_for_relogin,
-)
+from .etrade_common import DownloadError, fetch_history, run_download, stockplan_page
 
 OUTPUT_DIR = Path("input/orders")
 OUTPUT_FILE = OUTPUT_DIR / "orders.xlsx"
 
 YEAR_FILTER_SELECTOR = '[data-test-id="orders.year"]'
-ORDER_HISTORY_SELECTOR = 'div[data-test-id="orders.ordertbl.odrhistoryexpand"]'
-DETAIL_TIMEOUT_MS = 5_000
+ORDERS_API = "/webapisp/stockplan/ah/orders.json"
 
-# Orders-table columns we read, by header text. Their positions are looked up
-# from the header row so a reordered or renamed column fails loudly.
-COL_BENEFIT_TYPE = "Benefit Type"
-COL_ORDER_DATE = "Order Date"
-COL_SOLD_QTY = "Sold Qty."
-COL_EXEC_PRICE = "Execution Price"
-
-
-def _orders_table(page: Page) -> Locator:
-    """The main orders table: the one whose header has an "Order Date" column."""
-    return page.locator("table").filter(has=page.locator("thead th", has_text=COL_ORDER_DATE)).first
+# The order's ``planType`` code and the "Benefit Type" the orders table shows for it.
+BENEFIT_TYPES = {
+    "R": "Restricted Stock",  # RSU sell-to-cover at release
+    "S": "Restricted Stock",  # sale of released RSU shares
+    "P": "ESPP",
+    "G": "Stock Options",
+}
+EXECUTED = "Order Executed"
 
 
-def _column_indices(table: Locator) -> dict[str, int]:
-    """Map the columns we need to their 0-based positions in ``table``."""
-    # A header cell reads e.g. "Order Date\nSort Order Date"; the first line is the name.
-    headers = [
-        h.split("\n")[0].strip() for h in table.locator(":scope > thead th").all_inner_texts()
-    ]
-    wanted = (COL_BENEFIT_TYPE, COL_ORDER_DATE, COL_SOLD_QTY, COL_EXEC_PRICE)
-    missing = [name for name in wanted if name not in headers]
-    if missing:
-        raise DownloadError(f"orders table has no column(s) {missing}; headers are {headers}")
-    return {name: headers.index(name) for name in wanted}
-
-
-def _toggle_detail(row: Locator) -> None:
-    """The first cell of a row carries the expand/collapse chevron."""
-    row.locator("td").first.click()
-
-
-def _collapse_detail(row: Locator, page: Page) -> None:
-    """Collapse the detail panel only if it is actually open, so we never flip it open."""
-    detail = page.locator(ORDER_HISTORY_SELECTOR)
-    with contextlib.suppress(Exception):
-        if detail.count() and detail.first.is_visible():
-            _toggle_detail(row)
-
-
-def _get_execution_date(row: Locator, order_date: str, page: Page) -> str:
-    """
-    Expand the row, read the execution date(s) from its Order History panel,
-    collapse it again and return the date string (MM/DD/YYYY).
-
-    Falls back to ``order_date`` if anything goes wrong.
-
-    HTML structure (from DevTools inspection):
-      div[data-test-id="orders.ordertbl.odrhistoryexpand"]
-        button[aria-expanded]
-        div.collapse.in
-          table tbody tr                   (one tbody per transaction)
-            td.text-left  <- "Order Placed" / "Order Executed"
-            td.text-left  <- "11/17/2025 09:30:00 AM ET"
-    """
+def _decimal(raw: object, what: str, trade_id: object) -> Decimal:
     try:
-        _toggle_detail(row)
-    except Exception as e:
-        print(f"  WARNING: Could not click row to expand detail: {e}")
-        return order_date
+        value = Decimal(str(raw))
+    except InvalidOperation:
+        value = Decimal("NaN")
+    if not value.is_finite():
+        raise DownloadError(f"order {trade_id}: unreadable {what} {raw!r}")
+    return value
 
-    order_history_div = page.locator(ORDER_HISTORY_SELECTOR)
+
+def _plain(value: Decimal) -> str:
+    """Write a number without exponent or trailing zeros: 47.0 -> "47", 1E-4 -> "0.0001"."""
+    return format(value.normalize(), "f")
+
+
+def _api_timestamp_date(raw: object, trade_id: object) -> date:
+    """The date of an order-history timestamp such as "20230816093000"."""
     try:
-        order_history_div.wait_for(state="visible", timeout=DETAIL_TIMEOUT_MS)
-        executed_cells = order_history_div.locator("td").filter(has_text="Order Executed").all()
-    except Exception as e:
-        print(f"  WARNING: Order History section unavailable: {e}")
-        _collapse_detail(row, page)
-        return order_date
+        return datetime.strptime(str(raw)[:8], "%Y%m%d").date()
+    except ValueError as e:
+        raise DownloadError(f"order {trade_id}: unreadable timestamp {raw!r}") from e
 
-    exec_dates: list[str] = []
-    for exec_cell in executed_cells:
+
+def orders_from_api(records: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """
+    Turn the orders API's ``list`` into orders.xlsx rows, newest first.
+
+    Orders that never executed (canceled or still open) are left out. Sold Qty.
+    is the executed quantity and Execution Price the volume-weighted average
+    over all fills, unrounded. Raises DownloadError for an order it cannot read
+    rather than dropping a sale from the report.
+    """
+    rows: list[tuple[date, dict[str, str]]] = []
+    for order in records:
+        trade_id = order.get("tradeId")
+        fills = [h for h in order.get("orderHistory") or [] if h.get("transaction") == EXECUTED]
+        if not fills:
+            print(f"  Skipping order {trade_id}: never executed (status {order.get('status')!r})")
+            continue
+
+        plan_type = order.get("planType")
+        if plan_type not in BENEFIT_TYPES:
+            raise DownloadError(
+                f"order {trade_id}: unknown plan type {plan_type!r} "
+                f"({order.get('transType')!r}); add it to BENEFIT_TYPES"
+            )
+
         try:
-            # Date & Time is the immediately following sibling td,
-            # e.g. "12/08/2025 02:52:41 PM ET" — keep only the date part.
-            date_text = exec_cell.locator("xpath=following-sibling::td[1]").inner_text().strip()
-            exec_dates.append(date_text.split()[0])
-        except Exception as e:
-            print(f"  WARNING: Could not read execution date cell: {e}")
+            order_date = datetime.strptime(str(order.get("createdDate")).split()[0], "%m/%d/%Y")
+        except (ValueError, IndexError) as e:
+            raise DownloadError(
+                f"order {trade_id}: unreadable order date {order.get('createdDate')!r}"
+            ) from e
 
-    _collapse_detail(row, page)
+        fill_dates = sorted({_api_timestamp_date(h.get("dateTime"), trade_id) for h in fills})
+        if len(fill_dates) > 1:
+            print(
+                f"  WARNING: order {trade_id} placed on {order_date:%m/%d/%Y} executed on "
+                f"several dates {[f'{d:%m/%d/%Y}' for d in fill_dates]}; using the first. "
+                "This order may need manual review."
+            )
+        execution_date = fill_dates[0]
 
-    if not exec_dates:
-        print(
-            f"  WARNING: No execution dates found for order dated {order_date}, using Order Date."
+        sold = sum(
+            (_decimal(h.get("saleQty"), "fill quantity", trade_id) for h in fills), Decimal(0)
         )
-        return order_date
+        ordered = _decimal(order.get("numberOfShares"), "share count", trade_id)
+        if sold != ordered:
+            print(f"  NOTE: order {trade_id} filled {_plain(sold)} of {_plain(ordered)} shares.")
+        price = _decimal(order.get("executedPrice"), "execution price", trade_id)
 
-    unique_dates = set(exec_dates)
-    if len(unique_dates) > 1:
-        print(
-            f"  WARNING: Order placed on {order_date} has executions on MULTIPLE dates: "
-            f"{sorted(unique_dates)}. Using the first execution date. "
-            f"This order may need manual review."
+        rows.append(
+            (
+                execution_date,
+                {
+                    "Execution Date": f"{execution_date:%m/%d/%Y}",
+                    "Order Date": f"{order_date:%m/%d/%Y}",
+                    "Sold Qty.": _plain(sold),
+                    "Execution Price": f"${_plain(price)}",
+                    "Benefit Type": BENEFIT_TYPES[plan_type],
+                },
+            )
         )
-
-    return exec_dates[0]
+    rows.sort(key=lambda r: r[0], reverse=True)
+    return [row for _, row in rows]
 
 
 def merge_with_older_orders(new: pd.DataFrame, existing_file: Path, start: date) -> pd.DataFrame:
@@ -160,119 +149,37 @@ def merge_with_older_orders(new: pd.DataFrame, existing_file: Path, start: date)
     return pd.concat([older, new], ignore_index=True)
 
 
-def _print_table_diagnostics(page: Page, skipped: list[str]) -> None:
-    """Describe what the orders page shows, to adapt the scraper after a site change."""
-    print("  Diagnostics (no orders could be read):")
-    print(f"    page URL: {page.url}")
-    for line in skipped[:10]:
-        print(f"    skipped {line}")
-    tables = page.locator("table").all()
-    print(f"    tables on the page: {len(tables)}")
-    for t in tables[:5]:
-        role = t.get_attribute("role")
-        n_rows = t.locator("tbody tr").count()
-        header = " | ".join(h.strip() for h in t.locator("th").all_inner_texts())[:200]
-        print(f"    - role={role!r}, body rows={n_rows}, headers: {header}")
-    no_records = page.get_by_text(re.compile(r"no (records|results|orders)", re.I))
-    if no_records.count():
-        print(f"    page says: {no_records.first.inner_text().strip()[:120]!r}")
-
-
 def _ready(page: Page) -> Locator:
     return page.locator(YEAR_FILTER_SELECTOR)
 
 
-def _load_rows(page: Page) -> tuple[date, dict[str, int], list[Locator]]:
-    """
-    Apply the full-history filter, expand the table and return the filter's
-    start date, the column positions and the table's body rows.
-    """
-    start = apply_history_filter(page, year_dropdown=page.locator(YEAR_FILTER_SELECTOR))
-    click_view_all(page)
-
-    print("Scraping table data...")
-    table = _orders_table(page)
-    if table.count() == 0:
-        _print_table_diagnostics(page, [])
-        raise DownloadError("orders table not found; see the diagnostics above")
-    cols = _column_indices(table)
-    return start, cols, table.locator(":scope > tbody > tr").all()
-
-
-def _read_row(
-    row: Locator, i: int, cols: dict[str, int], page: Page, skipped: list[str]
-) -> dict[str, str] | None:
-    """Read one order row including its execution date; None if it is not a data row."""
-    cells = row.locator("td").all()
-    if len(cells) < max(cols.values()) + 1:
-        skipped.append(f"row {i + 1}: {len(cells)} cells, {row.inner_text()[:80]!r}")
-        return None
-
-    benefit_type = cells[cols[COL_BENEFIT_TYPE]].inner_text().strip()
-    order_date = cells[cols[COL_ORDER_DATE]].inner_text().strip()
-    sold_qty = cells[cols[COL_SOLD_QTY]].inner_text().strip()
-    exec_price = cells[cols[COL_EXEC_PRICE]].inner_text().strip()
-
-    print(f"  Row {i + 1}: {benefit_type} {order_date} qty={sold_qty} — fetching execution date...")
-    execution_date = _get_execution_date(row, order_date, page)
-    if execution_date != order_date:
-        print(f"    Order Date: {order_date}  →  Execution Date: {execution_date}")
-
-    return {
-        "Execution Date": execution_date,
-        "Order Date": order_date,
-        "Sold Qty.": sold_qty,
-        "Execution Price": exec_price,
-        "Benefit Type": benefit_type,
-    }
-
-
 def download_orders() -> None:
     with stockplan_page("orders", ready=_ready) as page:
-        start, cols, rows = _load_rows(page)
-        print(f"Found {len(rows)} rows.")
+        start, _, data = fetch_history(
+            page, api_path=ORDERS_API, year_dropdown=page.locator(YEAR_FILTER_SELECTOR)
+        )
 
-        data: list[dict[str, str]] = []
-        skipped: list[str] = []
-        relogins = 0
-        i = 0
-        while i < len(rows):
-            record = None if is_logged_out(page) else _read_row(rows[i], i, cols, page, skipped)
-            # A logout mid-row makes the lookup fall back to the order date, so the
-            # record is discarded and the row read again after the user logs back in.
-            if is_logged_out(page):
-                relogins += 1
-                if relogins > MAX_RELOGINS:
-                    raise SessionError(
-                        f"E-Trade ended the session {relogins} times; giving up after "
-                        f"{len(data)} orders. {OUTPUT_FILE} was left unchanged."
-                    )
-                wait_for_relogin(page, "orders", _ready)
-                total = len(rows)
-                start, cols, rows = _load_rows(page)
-                if len(rows) != total:
-                    raise DownloadError(
-                        f"order list changed after re-login ({total} -> {len(rows)} rows); "
-                        f"{OUTPUT_FILE} was left unchanged, please run the download again."
-                    )
-                if skipped and skipped[-1].startswith(f"row {i + 1}:"):
-                    skipped.pop()
-                continue  # retry the same row
-            if record is not None:
-                data.append(record)
-            i += 1
+    listing = data.get("pse") or {}
+    records = listing.get("list") or []
+    expected = listing.get("count")
+    if expected is not None and str(expected).isdigit() and int(expected) != len(records):
+        raise DownloadError(
+            f"E-Trade reports {expected} orders but sent {len(records)}; "
+            f"{OUTPUT_FILE} was left unchanged."
+        )
+    print(f"E-Trade returned {len(records)} order(s) since {start:%m/%d/%Y}.")
 
-        print(f"Extracted {len(data)} records.")
-        if not data:
-            _print_table_diagnostics(page, skipped)
-            raise DownloadError(
-                "no sell orders found in the orders table; see the diagnostics above"
-            )
+    rows = orders_from_api(records)
+    if not rows:
+        raise DownloadError(
+            f"E-Trade returned no executed orders since {start:%m/%d/%Y}; "
+            f"{OUTPUT_FILE} was left unchanged."
+        )
 
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        merged = merge_with_older_orders(pd.DataFrame(data), OUTPUT_FILE, start)
-        merged.to_excel(OUTPUT_FILE, index=False)
-        print(f"Saved orders to {OUTPUT_FILE}")
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    merged = merge_with_older_orders(pd.DataFrame(rows), OUTPUT_FILE, start)
+    merged.to_excel(OUTPUT_FILE, index=False)
+    print(f"Saved {len(rows)} order(s) to {OUTPUT_FILE}")
 
 
 def main() -> int:

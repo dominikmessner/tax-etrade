@@ -4,17 +4,24 @@ Shared Playwright plumbing for the E-Trade Stock Plan download scripts.
 All scrapers open the same site with the same saved session, apply the same
 "Custom" date filter and wait for the same loading spinner; this module holds
 that logic once so selector fixes land in one place.
+
+The data itself is not read from the rendered tables: applying the filter
+makes the page fetch its rows as JSON (``/webapisp/stockplan/ah/...``), and we
+read that response. It carries every row, with no pagination, plus the details
+(execution dates, document ids) the tables only show one row at a time.
+Calling those endpoints ourselves would need the page's per-session ``stk1``
+header, so we let the page make the request and capture its response.
 """
 
-import re
+import json
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import date, datetime
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from typing import Any
 
-from playwright.sync_api import Locator, Page, sync_playwright
+from playwright.sync_api import Locator, Page, Request, Response, sync_playwright
 
 SESSION_FILE = Path("input/etrade_session.json")
 STOCKPLAN_BASE_URL = "https://us.etrade.com/etx/sp/stockplan#/myAccount/"
@@ -31,7 +38,16 @@ MAX_RELOGINS = 10
 # Pause between PDF downloads so we do not hammer E-Trade's document service.
 REQUEST_DELAY_SECONDS = 5
 
-DOWNLOAD_BUTTON_SELECTOR = '[data-test-id="Stockplanconfig.transactiontable.download"]'
+ETRADE_ORIGIN = "https://us.etrade.com"
+CONFIRMATIONS_API = "/webapisp/stockplan/ah/confirmations.json"
+PDF_API = "/webapisp/stockplan/pdf/"
+# The PDF endpoint and the name of its id parameter for each benefit type, as the
+# confirmations page builds the link: release confirmations take a ``cId``,
+# exercise confirmations a ``tId``.
+CONFIRMATION_PDFS = {
+    "RS": ("getReleaseConfirmation.pdf", "cId"),
+    "G": ("getExerciseConfirmation.pdf", "tId"),
+}
 BENEFIT_TYPE_SELECTOR = '[data-test-id="stockplanconf.benefittype"]'
 APPLY_FILTER_SELECTOR = '[data-test-id="Filter applybtn"]'
 # The filters are custom "cfc__Dropdown" widgets (a combobox button plus a
@@ -189,18 +205,20 @@ def earliest_listed_year(year_dropdown: Locator) -> int:
     return min(years)
 
 
+def history_start(year_dropdown: Locator) -> date:
+    """January 1 of the oldest year E-Trade offers: the start of every download."""
+    return date(earliest_listed_year(year_dropdown), 1, 1)
+
+
 def apply_history_filter(
     page: Page,
     *,
+    start: date,
     year_dropdown: Locator,
     benefit_type: str | None = None,
-) -> date:
-    """
-    Select the "Custom" year range starting January 1 of the oldest year E-Trade
-    offers, apply it and return that start date.
-    """
+) -> None:
+    """Select the "Custom" year range starting at ``start`` and apply it."""
     print("Setting filters...")
-    start = date(earliest_listed_year(year_dropdown), 1, 1)
     print(f"Using start date {start:%m/%d/%Y} (oldest year E-Trade offers).")
     select_dropdown(year_dropdown, "Custom")
 
@@ -227,32 +245,113 @@ def apply_history_filter(
         )
     apply_button.click()
     wait_for_spinner(page)
-    return start
 
 
-def click_view_all(page: Page) -> None:
-    """Expand a paginated table to show every row, if the button is present."""
-    view_all_btn = page.get_by_role("button", name="View All", exact=True)
+def request_payload(request: Request) -> dict[str, Any]:
+    """The ``value`` object of a stock plan API request body, or {} if there is none."""
     try:
-        if view_all_btn.count() == 0 or not view_all_btn.first.is_visible():
-            return
-        print("Clicking 'View All'...")
-        view_all_btn.first.click()
-        wait_for_spinner(page)
-        # The page keeps polling, so "networkidle" never arrives. Wait until the
-        # "Viewing X of Y" counter shows everything or the button is gone.
-        page.wait_for_function(
-            """() => {
-                const btn = [...document.querySelectorAll('button')]
-                    .find(b => b.textContent.trim() === 'View All' && b.offsetParent !== null);
-                if (!btn) return true;
-                const m = document.body.innerText.match(/Viewing\\s+(\\d+)\\s+of\\s+(\\d+)/);
-                return m !== null && m[1] === m[2];
-            }""",
-            timeout=SPINNER_TIMEOUT_MS,
+        body = json.loads(request.post_data or "")
+    except ValueError:
+        return {}
+    value = body.get("value") if isinstance(body, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def parse_api_date(raw: object) -> date | None:
+    """Parse the API's M/D/YYYY dates ("1/1/2021", "01/1/2026"); None if unreadable."""
+    try:
+        month, day, year = (int(part) for part in str(raw).split("/"))
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def fetch_history(
+    page: Page,
+    *,
+    api_path: str,
+    year_dropdown: Locator,
+    benefit_type: str | None = None,
+) -> tuple[date, dict[str, Any], dict[str, Any]]:
+    """
+    Apply the full-history filter and capture the JSON the page fetches for it
+    from ``api_path``.
+
+    Returns the start date, the request's payload (it carries the
+    ``encryptedEmployeeId`` that document links need) and the response's
+    ``data`` object. Raises SessionError on an authentication failure and
+    DownloadError if the response is missing or empty.
+    """
+    start = history_start(year_dropdown)
+
+    def is_history_response(response: Response) -> bool:
+        if api_path not in response.url:
+            return False
+        payload = request_payload(response.request)
+        # The page also loads the current year on its own; wait for our range.
+        return parse_api_date(payload.get("startDate")) == start and (
+            benefit_type is None or payload.get("planTypeCode") == benefit_type
         )
-    except Exception as e:
-        print(f"  WARNING: 'View All' did not complete cleanly: {e}")
+
+    with page.expect_response(is_history_response, timeout=SPINNER_TIMEOUT_MS) as info:
+        apply_history_filter(
+            page, start=start, year_dropdown=year_dropdown, benefit_type=benefit_type
+        )
+    response = info.value
+    if response.status in (401, 403):
+        raise SessionError(f"E-Trade refused {api_path} (HTTP {response.status}); log in again")
+    if not response.ok:
+        raise DownloadError(f"{api_path}: HTTP {response.status} {response.status_text}")
+    try:
+        body = response.json()
+    except ValueError as e:
+        raise DownloadError(f"{api_path} did not return JSON: {e}") from e
+    data = body.get("data") if isinstance(body, dict) else None
+    if not isinstance(data, dict):
+        message = body.get("message_type") if isinstance(body, dict) else None
+        raise DownloadError(f"{api_path} returned no data (message: {message!r})")
+    return start, request_payload(response.request), data
+
+
+def confirmation_files(
+    confirmations: list[dict[str, Any]], filename_prefix: str
+) -> list[tuple[str, str]]:
+    """
+    Map each entry of the confirmations API to ``(id, filename)``, where the
+    filename is ``{prefix}_{YYYY-MM-DD}_{id}.pdf``.
+
+    Raises DownloadError if an entry has no id or an unreadable date, since a
+    silently skipped confirmation is a vest missing from the report.
+    """
+    files: list[tuple[str, str]] = []
+    for entry in confirmations:
+        doc_id = str(entry.get("confirmationId") or "").strip()
+        raw_date = entry.get("confirmationDate")
+        try:
+            day = datetime.strptime(str(raw_date), "%m/%d/%Y").date()
+        except ValueError:
+            day = None
+        if not doc_id.isdigit() or day is None:
+            raise DownloadError(f"unreadable confirmation entry {entry}")
+        files.append((doc_id, f"{filename_prefix}_{day.isoformat()}_{doc_id}.pdf"))
+    return files
+
+
+def unlisted_files(output_dir: Path, filename_prefix: str, ids: set[str]) -> list[Path]:
+    """
+    PDFs in ``output_dir`` named ``{prefix}_<date>_<id>.pdf`` whose id is not
+    one E-Trade lists, e.g. older downloads named after a timestamp.
+    """
+    return sorted(
+        path
+        for path in output_dir.glob(f"{filename_prefix}_*.pdf")
+        if path.stem.rsplit("_", 1)[-1] not in ids
+    )
+
+
+def pdf_url(benefit_type: str, employee_id: str, doc_id: str) -> str:
+    endpoint, id_param = CONFIRMATION_PDFS[benefit_type]
+    return f"{ETRADE_ORIGIN}{PDF_API}{endpoint}?eId={employee_id}&{id_param}={doc_id}"
 
 
 def download_confirmations(
@@ -266,9 +365,10 @@ def download_confirmations(
     Download every confirmation PDF of ``benefit_type`` from the Stock Plan
     Confirmations page into ``output_dir``.
 
-    Files are named ``{prefix}_{YYYY-MM-DD}_{cId}.pdf`` and skipped if already
-    present, so the script is safe to re-run. Every row is attempted; if any
-    fails, DownloadError is raised at the end. If E-Trade logs the session out
+    The page's confirmations list gives each document's id, so files are named
+    ``{prefix}_{YYYY-MM-DD}_{id}.pdf`` and those already present are skipped
+    without contacting E-Trade. Every missing file is attempted; if any fails,
+    DownloadError is raised at the end. If E-Trade logs the session out
     part-way, the script waits for the user to log in again and resumes.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -277,99 +377,99 @@ def download_confirmations(
     def ready(p: Page) -> Locator:
         return p.locator(BENEFIT_TYPE_SELECTOR)
 
-    def load_rows(page: Page) -> list[Locator]:
-        apply_history_filter(
+    def list_confirmations(page: Page) -> tuple[str, list[tuple[str, str]]]:
+        _, payload, data = fetch_history(
             page,
+            api_path=CONFIRMATIONS_API,
             year_dropdown=page.locator(YEAR_DROPDOWN_SELECTOR),
             benefit_type=benefit_type,
         )
-        click_view_all(page)
-        print(f"Scanning for {label} documents...")
-        rows: list[Locator] = (
-            page.locator("tr").filter(has=page.locator(DOWNLOAD_BUTTON_SELECTOR)).all()
-        )
-        return rows
+        listing = data.get("confirmation") or {}
+        if listing.get("hasError"):
+            raise DownloadError(
+                f"E-Trade could not list {label} confirmations: {listing.get('errorMessage')!r}"
+            )
+        employee_id = str(payload.get("encryptedEmployeeId") or "")
+        if not employee_id:
+            raise DownloadError("the confirmations request carries no employee id")
+        return employee_id, confirmation_files(listing.get("confirmations") or [], filename_prefix)
 
     with stockplan_page(section, ready=ready) as page:
-        rows = load_rows(page)
-        print(f"Found {len(rows)} potential documents.")
+        employee_id, files = list_confirmations(page)
+        missing = [(doc_id, name) for doc_id, name in files if not (output_dir / name).exists()]
+        print(
+            f"E-Trade lists {len(files)} {label} confirmation(s); "
+            f"{len(files) - len(missing)} already downloaded, {len(missing)} to fetch."
+        )
 
         failures = 0
         relogins = 0
         i = 0
-        while i < len(rows):
+        while i < len(missing):
+            doc_id, name = missing[i]
+            if i:
+                time.sleep(REQUEST_DELAY_SECONDS)
             try:
-                if is_logged_out(page):
-                    raise SessionError("session ended")
-                _download_row(page, rows[i], output_dir, filename_prefix)
-            except Exception as e:
-                if isinstance(e, SessionError) or is_logged_out(page):
-                    relogins += 1
-                    if relogins > MAX_RELOGINS:
-                        raise SessionError(
-                            f"E-Trade ended the session {relogins} times; giving up after "
-                            f"{i} of {len(rows)} {label} confirmation(s)."
-                        ) from e
-                    wait_for_relogin(page, section, ready)
-                    total = len(rows)
-                    rows = load_rows(page)
-                    if len(rows) != total:
-                        raise DownloadError(
-                            f"{label} list changed after re-login ({total} -> {len(rows)} rows); "
-                            "please run the download again."
-                        ) from e
-                    continue  # retry the same row
-                failures += 1
-                print(f"Error processing row {i}: {e}")
+                _fetch_pdf(page, pdf_url(benefit_type, employee_id, doc_id), output_dir / name)
+            except DownloadError as e:
+                if not _session_ended(page, section, e):
+                    failures += 1
+                    print(f"  ERROR: {e}")
+                    i += 1
+                    continue
+                relogins += 1
+                if relogins > MAX_RELOGINS:
+                    raise SessionError(
+                        f"E-Trade ended the session {relogins} times; giving up after "
+                        f"{i} of {len(missing)} new {label} confirmation(s)."
+                    ) from e
+                wait_for_relogin(page, section, ready)
+                employee_id, _ = list_confirmations(page)
+                continue  # retry the same file
             i += 1
 
+    stray = unlisted_files(output_dir, filename_prefix, {doc_id for doc_id, _ in files})
+    if stray:
+        names = ", ".join(path.name for path in stray)
+        print(
+            f"  WARNING: {len(stray)} file(s) in {output_dir} are not among the {label} "
+            f"confirmations E-Trade lists: {names}. The tax engine reads every PDF in that "
+            "folder, so delete any that duplicate a listed confirmation (older downloads "
+            "were sometimes named after a timestamp instead of the document id)."
+        )
     if failures:
         raise DownloadError(
-            f"{failures} of {len(rows)} {label} confirmation(s) could not be downloaded"
+            f"{failures} of {len(missing)} {label} confirmation(s) could not be downloaded"
         )
 
 
-def _download_row(page: Page, row: Locator, output_dir: Path, filename_prefix: str) -> None:
-    row_text = row.inner_text()
-    date_match = re.search(r"(\d{2}/\d{2}/\d{4})", row_text)
-    if not date_match:
-        raise DownloadError(f"no date found in row {row_text[:80]!r}")
+def _fetch_pdf(page: Page, url: str, file_path: Path) -> None:
+    """Fetch one PDF with the browser session's cookies and save it to ``file_path``."""
+    print(f"Downloading {file_path.name}...")
+    response = page.context.request.get(url)
+    body = response.body()
+    if not response.ok or not body.startswith(b"%PDF"):
+        raise DownloadError(
+            f"{file_path.name}: HTTP {response.status}, {len(body)} bytes "
+            f"of {response.headers.get('content-type', 'unknown type')} instead of a PDF"
+        )
+    partial = file_path.with_name(file_path.name + ".part")
+    partial.write_bytes(body)
+    partial.replace(file_path)
+    print(f"Saved to {file_path}")
 
+
+def _session_ended(page: Page, section: str, error: Exception) -> bool:
+    """
+    After a failed PDF fetch, reload the page to tell an expired session (E-Trade
+    sends us to its login screen) from a problem with this one document.
+    """
     try:
-        formatted_date = datetime.strptime(date_match.group(1), "%m/%d/%Y").strftime("%Y-%m-%d")
-    except ValueError as e:
-        raise DownloadError(f"unparseable date {date_match.group(1)!r}") from e
-
-    print(f"Checking confirmation for {formatted_date}...")
-
-    # Clicking the download icon opens the PDF in a popup; its URL carries the
-    # document id (cId) we use to build a stable filename.
-    with page.expect_popup() as popup_info:
-        row.locator(DOWNLOAD_BUTTON_SELECTOR).click()
-    popup = popup_info.value
-    try:
-        popup.wait_for_load_state()
-        pdf_url = popup.url
-        if "login" in pdf_url:
-            raise SessionError("session ended")
-
-        c_id = parse_qs(urlparse(pdf_url).query).get("cId", [""])[0]
-        if not c_id:
-            print(f"Could not extract cId from URL: {pdf_url}. Using timestamp fallback.")
-            c_id = str(int(time.time()))
-
-        file_path = output_dir / f"{filename_prefix}_{formatted_date}_{c_id}.pdf"
-        if file_path.exists():
-            print(f"File {file_path.name} already exists. Skipping.")
-            return
-
-        print(f"Downloading {file_path.name}...")
-        # Fetch via the browser context so the session cookies are sent.
-        response = page.context.request.get(pdf_url)
-        if not response.ok:
-            raise DownloadError(f"{file_path.name}: HTTP {response.status} {response.status_text}")
-        file_path.write_bytes(response.body())
-        print(f"Saved to {file_path}")
-    finally:
-        popup.close()
-        time.sleep(REQUEST_DELAY_SECONDS)
+        page.goto(STOCKPLAN_BASE_URL + section)
+        page.wait_for_timeout(2000)
+    except Exception:
+        return True
+    ended = is_logged_out(page)
+    if ended:
+        print(f"  {error}; the E-Trade session has ended.")
+    return ended

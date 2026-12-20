@@ -40,6 +40,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   device"), the download asks you to log in again in the open browser window and
   continues where it stopped, instead of failing the remaining files or saving
   order dates as execution dates
+- The orders and confirmation downloads read the list E-Trade's page loads for
+  its filter instead of opening each order or document one by one: the orders
+  download takes seconds, and confirmations already on disk are no longer
+  requested again. Sale prices are E-Trade's exact average execution price
+  instead of the table's price rounded to the cent
+- Options confirmations are named after their document id. Before, each download
+  saved another copy under a timestamp name, and every copy was counted as a
+  separate exercise and sale. The download now warns about PDFs in the folder
+  that E-Trade does not list
 
 ## [0.1.0] - 2026-02-05
 

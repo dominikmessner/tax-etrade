@@ -1,5 +1,6 @@
 """
-Tests for the exit codes of the E-Trade download commands.
+Tests for the E-Trade download commands: their exit codes, and how they turn
+the stock plan API's JSON into orders.xlsx rows and confirmation file names.
 
 No browser is started: a missing session file is detected before Playwright
 launches, which is enough to exercise the failure paths.
@@ -18,7 +19,7 @@ from tax_engine.etrade_common import DownloadError, SessionError, run_download
 from tax_engine.etrade_download_espp import main as espp_main
 from tax_engine.etrade_download_options import main as options_main
 from tax_engine.etrade_download_orders import main as orders_main
-from tax_engine.etrade_download_orders import merge_with_older_orders
+from tax_engine.etrade_download_orders import merge_with_older_orders, orders_from_api
 from tax_engine.etrade_download_rsu import main as rsu_main
 
 
@@ -202,3 +203,153 @@ class TestWaitForRelogin:
         with pytest.raises(SessionError, match="No login within"):
             etrade_common.wait_for_relogin(page, "orders", _ready)
         assert page.saved_to is None
+
+
+def _order(
+    trade_id: int,
+    fills: list[tuple[str, str, str]],
+    *,
+    plan_type: str = "R",
+    created: str = "08/16/2023 04:23:14",
+    shares: str = "77.0",
+    price: str = "45.49",
+) -> dict[str, Any]:
+    """An orders API entry, trimmed to the fields we read; fills are (timestamp, qty, price)."""
+    history: list[dict[str, Any]] = [
+        {
+            "dateTime": "20230816042314",
+            "saleQty": shares,
+            "price": "MKT",
+            "transaction": "Order Placed",
+        }
+    ]
+    history += [
+        {"dateTime": ts, "saleQty": qty, "price": p, "transaction": "Order Executed"}
+        for ts, qty, p in fills
+    ]
+    return {
+        "tradeId": str(trade_id),
+        "planType": plan_type,
+        "transType": "RS STC",
+        "status": "Settled",
+        "createdDate": created,
+        "numberOfShares": shares,
+        "executedPrice": price,
+        "orderHistory": history,
+    }
+
+
+class TestOrdersFromApi:
+    def test_reads_execution_date_from_history(self) -> None:
+        rows = orders_from_api(
+            [_order(1, [("20230817093000", "77.0", "45.49")], created="08/16/2023 04:23:14")]
+        )
+        assert rows == [
+            {
+                "Execution Date": "08/17/2023",
+                "Order Date": "08/16/2023",
+                "Sold Qty.": "77",
+                "Execution Price": "$45.49",
+                "Benefit Type": "Restricted Stock",
+            }
+        ]
+
+    def test_keeps_unrounded_average_price_and_sums_fills(self) -> None:
+        order = _order(
+            2,
+            [("20241210093000", "100.0", "57.915"), ("20241210093001", "68.0", "57.905")],
+            shares="168.0",
+            price="57.911667",
+        )
+        (row,) = orders_from_api([order])
+        assert row["Sold Qty."] == "168"
+        assert row["Execution Price"] == "$57.911667"
+
+    def test_fractional_quantity_is_written_without_exponent(self) -> None:
+        (row,) = orders_from_api(
+            [_order(3, [("20250101093000", "0.0001", "50")], shares="0.0001", price="50.0")]
+        )
+        assert row["Sold Qty."] == "0.0001"
+        assert row["Execution Price"] == "$50"
+
+    @pytest.mark.parametrize(
+        ("plan_type", "benefit"),
+        [
+            ("R", "Restricted Stock"),
+            ("S", "Restricted Stock"),
+            ("P", "ESPP"),
+            ("G", "Stock Options"),
+        ],
+    )
+    def test_maps_plan_type(self, plan_type: str, benefit: str) -> None:
+        (row,) = orders_from_api(
+            [_order(4, [("20230816093000", "77.0", "45.49")], plan_type=plan_type)]
+        )
+        assert row["Benefit Type"] == benefit
+
+    def test_unknown_plan_type_fails(self) -> None:
+        with pytest.raises(DownloadError, match="unknown plan type 'X'"):
+            orders_from_api([_order(5, [("20230816093000", "77.0", "45.49")], plan_type="X")])
+
+    def test_skips_orders_that_never_executed(self) -> None:
+        assert orders_from_api([_order(6, [])]) == []
+
+    def test_fills_on_several_days_use_the_first_and_warn(
+        self, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        order = _order(7, [("20230818100000", "40.0", "45"), ("20230817100000", "37.0", "46")])
+        (row,) = orders_from_api([order])
+        assert row["Execution Date"] == "08/17/2023"
+        assert "several dates" in capsys.readouterr().out
+
+    def test_unreadable_price_fails(self) -> None:
+        with pytest.raises(DownloadError, match="execution price"):
+            orders_from_api([_order(8, [("20230816093000", "77.0", "?")], price="None")])
+
+    def test_sorted_newest_first(self) -> None:
+        rows = orders_from_api(
+            [
+                _order(9, [("20210203093000", "1", "1")], created="02/03/2021 04:00:00"),
+                _order(10, [("20251210093000", "1", "1")], created="12/10/2025 04:00:00"),
+            ]
+        )
+        assert [r["Execution Date"] for r in rows] == ["12/10/2025", "02/03/2021"]
+
+
+class TestConfirmationFiles:
+    def test_names_files_by_date_and_id(self) -> None:
+        files = etrade_common.confirmation_files(
+            [{"confirmationDate": "11/15/2021", "confirmationId": "55508531"}],
+            "RSU_Confirmation",
+        )
+        assert files == [("55508531", "RSU_Confirmation_2021-11-15_55508531.pdf")]
+
+    def test_unreadable_entry_fails(self) -> None:
+        with pytest.raises(DownloadError, match="unreadable confirmation entry"):
+            etrade_common.confirmation_files(
+                [{"confirmationDate": "11/15/2021", "confirmationId": None}], "RSU_Confirmation"
+            )
+
+    def test_pdf_url_uses_the_id_parameter_of_each_type(self) -> None:
+        assert etrade_common.pdf_url("RS", "EID", "1").endswith(
+            "/getReleaseConfirmation.pdf?eId=EID&cId=1"
+        )
+        assert etrade_common.pdf_url("G", "EID", "2").endswith(
+            "/getExerciseConfirmation.pdf?eId=EID&tId=2"
+        )
+
+    def test_unlisted_files_finds_timestamp_named_downloads(self, tmp_path: Path) -> None:
+        listed = tmp_path / "Options_Confirmation_2024-05-16_82326069.pdf"
+        stray = tmp_path / "Options_Confirmation_2024-05-16_1775591968.pdf"
+        for path in (listed, stray, tmp_path / "notes.pdf"):
+            path.write_bytes(b"%PDF")
+        assert etrade_common.unlisted_files(tmp_path, "Options_Confirmation", {"82326069"}) == [
+            stray
+        ]
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [("1/1/2021", date(2021, 1, 1)), ("01/1/2026", date(2026, 1, 1)), ("", None), (None, None)],
+    )
+    def test_parse_api_date(self, raw: object, expected: date | None) -> None:
+        assert etrade_common.parse_api_date(raw) == expected
