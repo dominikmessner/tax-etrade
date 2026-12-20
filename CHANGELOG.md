@@ -36,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   are kept
 - The orders download stops with an error instead of reporting success when it
   cannot read any orders
+- When E-Trade ends the session during a download ("logged in from another
+  device"), the download asks you to log in again in the open browser window and
+  continues where it stopped, instead of failing the remaining files or saving
+  order dates as execution dates
 
 ## [0.1.0] - 2026-02-05
 

@@ -22,6 +22,12 @@ STOCKPLAN_BASE_URL = "https://us.etrade.com/etx/sp/stockplan#/myAccount/"
 SPINNER_SELECTOR = ".spinner-overlay-spinner"
 PAGE_LOAD_TIMEOUT_MS = 10_000
 SPINNER_TIMEOUT_MS = 30_000
+# How long to wait for the user to log in again after E-Trade ends the session mid-download.
+RELOGIN_TIMEOUT_SECONDS = 600
+# The post-login URL must stay unchanged this long before we navigate away, so an
+# MFA step that briefly leaves the login URL is not interrupted.
+RELOGIN_SETTLE_SECONDS = 5
+MAX_RELOGINS = 10
 # Pause between PDF downloads so we do not hammer E-Trade's document service.
 REQUEST_DELAY_SECONDS = 5
 
@@ -91,6 +97,53 @@ def stockplan_page(section: str, ready: Callable[[Page], Locator]) -> Iterator[P
             yield page
         finally:
             browser.close()
+
+
+def is_logged_out(page: Page) -> bool:
+    """True if E-Trade bounced the page to its login screen."""
+    return "login" in page.url
+
+
+def wait_for_relogin(page: Page, section: str, ready: Callable[[Page], Locator]) -> None:
+    """
+    Block until the user has logged in again in the open browser window, then
+    reopen ``section`` and save the fresh session.
+
+    Raises SessionError if no login happens within RELOGIN_TIMEOUT_SECONDS.
+    """
+    print(
+        "\n*** E-Trade logged the session out. Please log in again in the browser window "
+        f"(waiting up to {RELOGIN_TIMEOUT_SECONDS // 60} minutes). ***"
+    )
+    url = STOCKPLAN_BASE_URL + section
+    deadline = time.monotonic() + RELOGIN_TIMEOUT_SECONDS
+    last_url = ""
+    settled_since = time.monotonic()
+    while time.monotonic() < deadline:
+        page.wait_for_timeout(1000)
+        current = page.url
+        if "login" in current or current != last_url:
+            last_url = current
+            settled_since = time.monotonic()
+            continue
+        if time.monotonic() - settled_since < RELOGIN_SETTLE_SECONDS:
+            continue
+        try:
+            page.goto(url)
+            page.wait_for_url(
+                lambda u: section in u and "login" not in u, timeout=PAGE_LOAD_TIMEOUT_MS
+            )
+            ready(page).wait_for(timeout=PAGE_LOAD_TIMEOUT_MS)
+        except Exception:
+            # Not really logged in yet (or bounced again): keep waiting.
+            last_url = ""
+            continue
+        page.context.storage_state(path=str(SESSION_FILE))
+        print("Login detected, resuming download.")
+        return
+    raise SessionError(
+        f"No login within {RELOGIN_TIMEOUT_SECONDS // 60} minutes. Please run tax-login and retry."
+    )
 
 
 def wait_for_spinner(page: Page, timeout_ms: int = SPINNER_TIMEOUT_MS) -> None:
@@ -186,7 +239,18 @@ def click_view_all(page: Page) -> None:
         print("Clicking 'View All'...")
         view_all_btn.first.click()
         wait_for_spinner(page)
-        page.wait_for_load_state("networkidle", timeout=PAGE_LOAD_TIMEOUT_MS)
+        # The page keeps polling, so "networkidle" never arrives. Wait until the
+        # "Viewing X of Y" counter shows everything or the button is gone.
+        page.wait_for_function(
+            """() => {
+                const btn = [...document.querySelectorAll('button')]
+                    .find(b => b.textContent.trim() === 'View All' && b.offsetParent !== null);
+                if (!btn) return true;
+                const m = document.body.innerText.match(/Viewing\\s+(\\d+)\\s+of\\s+(\\d+)/);
+                return m !== null && m[1] === m[2];
+            }""",
+            timeout=SPINNER_TIMEOUT_MS,
+        )
     except Exception as e:
         print(f"  WARNING: 'View All' did not complete cleanly: {e}")
 
@@ -204,31 +268,60 @@ def download_confirmations(
 
     Files are named ``{prefix}_{YYYY-MM-DD}_{cId}.pdf`` and skipped if already
     present, so the script is safe to re-run. Every row is attempted; if any
-    fails, DownloadError is raised at the end.
+    fails, DownloadError is raised at the end. If E-Trade logs the session out
+    part-way, the script waits for the user to log in again and resumes.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
+    section = "stockPlanConfirmations"
 
-    with stockplan_page(
-        "stockPlanConfirmations", ready=lambda p: p.locator(BENEFIT_TYPE_SELECTOR)
-    ) as page:
+    def ready(p: Page) -> Locator:
+        return p.locator(BENEFIT_TYPE_SELECTOR)
+
+    def load_rows(page: Page) -> list[Locator]:
         apply_history_filter(
             page,
             year_dropdown=page.locator(YEAR_DROPDOWN_SELECTOR),
             benefit_type=benefit_type,
         )
         click_view_all(page)
-
         print(f"Scanning for {label} documents...")
-        rows = page.locator("tr").filter(has=page.locator(DOWNLOAD_BUTTON_SELECTOR)).all()
+        rows: list[Locator] = (
+            page.locator("tr").filter(has=page.locator(DOWNLOAD_BUTTON_SELECTOR)).all()
+        )
+        return rows
+
+    with stockplan_page(section, ready=ready) as page:
+        rows = load_rows(page)
         print(f"Found {len(rows)} potential documents.")
 
         failures = 0
-        for i, row in enumerate(rows):
+        relogins = 0
+        i = 0
+        while i < len(rows):
             try:
-                _download_row(page, row, output_dir, filename_prefix)
+                if is_logged_out(page):
+                    raise SessionError("session ended")
+                _download_row(page, rows[i], output_dir, filename_prefix)
             except Exception as e:
+                if isinstance(e, SessionError) or is_logged_out(page):
+                    relogins += 1
+                    if relogins > MAX_RELOGINS:
+                        raise SessionError(
+                            f"E-Trade ended the session {relogins} times; giving up after "
+                            f"{i} of {len(rows)} {label} confirmation(s)."
+                        ) from e
+                    wait_for_relogin(page, section, ready)
+                    total = len(rows)
+                    rows = load_rows(page)
+                    if len(rows) != total:
+                        raise DownloadError(
+                            f"{label} list changed after re-login ({total} -> {len(rows)} rows); "
+                            "please run the download again."
+                        ) from e
+                    continue  # retry the same row
                 failures += 1
                 print(f"Error processing row {i}: {e}")
+            i += 1
 
     if failures:
         raise DownloadError(
@@ -257,6 +350,8 @@ def _download_row(page: Page, row: Locator, output_dir: Path, filename_prefix: s
     try:
         popup.wait_for_load_state()
         pdf_url = popup.url
+        if "login" in pdf_url:
+            raise SessionError("session ended")
 
         c_id = parse_qs(urlparse(pdf_url).query).get("cId", [""])[0]
         if not c_id:
