@@ -10,7 +10,7 @@ import re
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -18,9 +18,6 @@ from playwright.sync_api import Locator, Page, sync_playwright
 
 SESSION_FILE = Path("input/etrade_session.json")
 STOCKPLAN_BASE_URL = "https://us.etrade.com/etx/sp/stockplan#/myAccount/"
-
-# E-Trade's "Custom" year filter needs an explicit start date (MM/DD/YY).
-HISTORY_START = "01/01/19"
 
 SPINNER_SELECTOR = ".spinner-overlay-spinner"
 PAGE_LOAD_TIMEOUT_MS = 10_000
@@ -31,6 +28,10 @@ REQUEST_DELAY_SECONDS = 5
 DOWNLOAD_BUTTON_SELECTOR = '[data-test-id="Stockplanconfig.transactiontable.download"]'
 BENEFIT_TYPE_SELECTOR = '[data-test-id="stockplanconf.benefittype"]'
 APPLY_FILTER_SELECTOR = '[data-test-id="Filter applybtn"]'
+# The filters are custom "cfc__Dropdown" widgets (a combobox button plus a
+# listbox), not native <select> elements, so select_option() cannot be used.
+YEAR_DROPDOWN_SELECTOR = '.cfc__Dropdown__root:has(> label:text-is("Year"))'
+START_DATE_SELECTOR = 'input[name="Date Range Start"]'
 
 
 class DownloadError(RuntimeError):
@@ -105,26 +106,75 @@ def wait_for_spinner(page: Page, timeout_ms: int = SPINNER_TIMEOUT_MS) -> None:
         print(f"  WARNING: loading spinner still visible after {timeout_ms // 1000}s; continuing.")
 
 
+def select_dropdown(dropdown: Locator, value: str) -> None:
+    """
+    Pick the option whose ``data-dropdown-option-value`` is ``value`` in an
+    E-Trade ``cfc__Dropdown`` widget, given its root element.
+
+    Raises DownloadError if the option did not become selected.
+    """
+    dropdown.get_by_role("combobox").click()
+    option = dropdown.locator(f'[role="option"][data-dropdown-option-value="{value}"]')
+    option.click()
+    if option.get_attribute("aria-selected") != "true":
+        raise DownloadError(f"could not select {value!r} in the filter dropdown")
+
+
+def earliest_listed_year(year_dropdown: Locator) -> int:
+    """
+    Return the oldest year offered in an E-Trade "Year" dropdown.
+
+    E-Trade rejects a "Custom" start date before the oldest listed year
+    ("Please enter valid date"), so this is how far back a download can reach.
+    """
+    values = year_dropdown.locator('[role="option"]').evaluate_all(
+        "els => els.map(e => e.getAttribute('data-dropdown-option-value'))"
+    )
+    years = [int(v) for v in values if v and v.isdigit()]
+    if not years:
+        raise DownloadError(f"no years found in the Year filter (options: {values})")
+    return min(years)
+
+
 def apply_history_filter(
     page: Page,
     *,
-    year_select: Locator,
+    year_dropdown: Locator,
     benefit_type: str | None = None,
-) -> None:
-    """Select the "Custom" year range from ``HISTORY_START`` and apply it."""
+) -> date:
+    """
+    Select the "Custom" year range starting January 1 of the oldest year E-Trade
+    offers, apply it and return that start date.
+    """
     print("Setting filters...")
-    year_select.select_option("Custom")
+    start = date(earliest_listed_year(year_dropdown), 1, 1)
+    print(f"Using start date {start:%m/%d/%Y} (oldest year E-Trade offers).")
+    select_dropdown(year_dropdown, "Custom")
 
-    start_date_input = page.get_by_role("textbox", name="Start date (format: MM/DD/YY)")
+    # The end date defaults to the end of the current year, which is what we want.
+    # The start field is a masked input: type only the digits (it adds the
+    # slashes itself) instead of setting the value with fill().
+    start_date_input = page.locator(START_DATE_SELECTOR)
     start_date_input.click()
-    start_date_input.dblclick()  # select any existing text so fill() replaces it
-    start_date_input.fill(HISTORY_START)
+    start_date_input.press("ControlOrMeta+a")
+    start_date_input.press("Backspace")
+    start_date_input.press_sequentially(f"{start:%m%d%Y}", delay=50)
+    start_date_input.press("Tab")  # leave the field so it validates
 
     if benefit_type is not None:
-        page.locator(BENEFIT_TYPE_SELECTOR).get_by_label("Benefit Type").select_option(benefit_type)
+        select_dropdown(page.locator(BENEFIT_TYPE_SELECTOR), benefit_type)
 
-    page.locator(APPLY_FILTER_SELECTOR).click()
+    apply_button = page.locator(APPLY_FILTER_SELECTOR)
+    if apply_button.is_disabled():
+        messages = [m.strip() for m in page.get_by_text("valid date").all_inner_texts()]
+        raise DownloadError(
+            f"E-Trade rejected the start date {start:%m/%d/%Y} "
+            f"(field shows {start_date_input.input_value()!r}; messages: {messages}); "
+            "the Apply button stays disabled"
+        )
+    apply_button.click()
     wait_for_spinner(page)
+    return start
 
 
 def click_view_all(page: Page) -> None:
@@ -161,7 +211,11 @@ def download_confirmations(
     with stockplan_page(
         "stockPlanConfirmations", ready=lambda p: p.locator(BENEFIT_TYPE_SELECTOR)
     ) as page:
-        apply_history_filter(page, year_select=page.get_by_label("Year"), benefit_type=benefit_type)
+        apply_history_filter(
+            page,
+            year_dropdown=page.locator(YEAR_DROPDOWN_SELECTOR),
+            benefit_type=benefit_type,
+        )
         click_view_all(page)
 
         print(f"Scanning for {label} documents...")

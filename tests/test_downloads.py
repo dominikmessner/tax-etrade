@@ -5,9 +5,11 @@ No browser is started: a missing session file is detected before Playwright
 launches, which is enough to exercise the failure paths.
 """
 
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
+import pandas as pd
 import pytest
 
 from tax_engine import download_all, etrade_common
@@ -15,6 +17,7 @@ from tax_engine.etrade_common import DownloadError, SessionError, run_download
 from tax_engine.etrade_download_espp import main as espp_main
 from tax_engine.etrade_download_options import main as options_main
 from tax_engine.etrade_download_orders import main as orders_main
+from tax_engine.etrade_download_orders import merge_with_older_orders
 from tax_engine.etrade_download_rsu import main as rsu_main
 
 
@@ -92,3 +95,50 @@ class TestDownloadAll:
     def test_login_failure_exits_nonzero(self) -> None:
         with patch.object(download_all, "login", side_effect=RuntimeError("no browser")):
             assert download_all.main() == 1
+
+
+class TestMergeWithOlderOrders:
+    """A new orders download only covers E-Trade's window; older rows must survive."""
+
+    @staticmethod
+    def _row(order_date: str, qty: str = "10") -> dict[str, str]:
+        return {
+            "Execution Date": order_date,
+            "Order Date": order_date,
+            "Sold Qty.": qty,
+            "Execution Price": "$100.00",
+            "Benefit Type": "Restricted Stock",
+        }
+
+    def test_without_existing_file_returns_new(self, tmp_path: Path) -> None:
+        new = pd.DataFrame([self._row("03/01/2025")])
+        merged = merge_with_older_orders(new, tmp_path / "orders.xlsx", date(2024, 1, 1))
+        assert merged.equals(new)
+
+    def test_keeps_only_rows_before_window(self, tmp_path: Path) -> None:
+        existing_file = tmp_path / "orders.xlsx"
+        pd.DataFrame(
+            [self._row("06/15/2022"), self._row("12/31/2023"), self._row("02/01/2024")]
+        ).to_excel(existing_file, index=False)
+        new = pd.DataFrame([self._row("02/01/2024"), self._row("03/01/2025")])
+
+        merged = merge_with_older_orders(new, existing_file, date(2024, 1, 1))
+
+        assert list(merged["Order Date"]) == [
+            "06/15/2022",
+            "12/31/2023",
+            "02/01/2024",
+            "03/01/2025",
+        ]
+
+    def test_keeps_rows_with_unreadable_order_date(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        existing_file = tmp_path / "orders.xlsx"
+        pd.DataFrame([self._row("garbage")]).to_excel(existing_file, index=False)
+        new = pd.DataFrame([self._row("03/01/2025")])
+
+        merged = merge_with_older_orders(new, existing_file, date(2024, 1, 1))
+
+        assert list(merged["Order Date"]) == ["garbage", "03/01/2025"]
+        assert "unreadable Order Date" in capsys.readouterr().out

@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A sale with a missing price, date or quantity stops the run with a list of the
   affected rows instead of crashing or being left out of the report
 - The per-sale details in the PDF show the exact average cost used for the calculation
+- The E-Trade downloads work again after E-Trade's site redesign (new filter
+  dropdowns, date range field and orders table). The download starts at the oldest
+  year E-Trade offers, and orders already in `orders.xlsx` from before that year
+  are kept
+- The orders download stops with an error instead of reporting success when it
+  cannot read any orders
 
 ## [0.1.0] - 2026-02-05
 
