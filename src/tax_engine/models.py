@@ -15,6 +15,10 @@ from pathlib import Path
 MONEY_PRECISION = Decimal("0.0001")
 
 
+class InputDataError(ValueError):
+    """A downloaded file contains a transaction that cannot be used as-is."""
+
+
 class LazyFxRateWarning(UserWarning):
     """Emitted when an FX rate is fetched on-demand instead of via prefetch_ecb_rates()."""
 

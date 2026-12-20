@@ -149,7 +149,11 @@ def _candidate_pdfs(folder: Path, dates: set[date]) -> list[Path]:
     for path in sorted(folder.glob("*.pdf")):
         match = _FILE_DATE.search(path.stem)
         # Files we did not name ourselves are read too; they may be on any date.
-        if match is None or match.group(1) in wanted:
+        try:
+            day = date.fromisoformat(match.group(1)) if match else None
+        except ValueError:
+            day = None
+        if day is None or day.isoformat() in wanted:
             candidates.append(path)
     return candidates
 
@@ -163,12 +167,15 @@ def attach_confirmations(events: list[StockEvent], input_dir: Path) -> int:
     shares but another value is reported and not used.
     """
     attached = 0
+    cited = {Path(e.source_document) for e in events if e.source_document}
     for kind in KINDS.values():
         pending = [e for e in events if e.event_type == kind.event_type and needs_confirmation(e)]
         if not pending:
             continue
         pdfs: dict[tuple[date, Decimal, Decimal], list[Path]] = {}
         for path in _candidate_pdfs(input_dir / kind.folder, {e.event_date for e in pending}):
+            if path in cited:
+                continue
             facts = kind.parse(path)
             if facts is not None:
                 key = (facts.event_date, facts.shares, facts.price_usd)

@@ -6,6 +6,7 @@ and sale price (for same-day sales) from the PDF table.
 """
 
 import contextlib
+import hashlib
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -13,6 +14,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import pdfplumber
+
+from .models import InputDataError
 
 
 @dataclass
@@ -29,6 +32,17 @@ class OptionsExercise:
     order_number: str
     source_file: str  # file name only, e.g. "cash_exercise.pdf"
     source_path: str = ""  # path relative to the project root, for the evidence bundle
+
+    def _exercise_details(self) -> tuple[object, ...]:
+        return (
+            self.exercise_date,
+            self.exercise_type,
+            self.shares_exercised,
+            self.fmv_usd,
+            self.grant_price_usd,
+            self.sale_price_usd,
+            self.shares_sold,
+        )
 
 
 def _parse_usd(value: str) -> Decimal | None:
@@ -146,9 +160,35 @@ def load_options_events(options_dir: Path = Path("input/options")) -> list["Opti
     print(f"Found {len(pdf_files)} options confirmation PDF(s).")
 
     exercises: list[OptionsExercise] = []
+    seen: dict[str, OptionsExercise] = {}
+    by_details: dict[tuple[object, ...], OptionsExercise] = {}
     for pdf_path in pdf_files:
         result = parse_options_pdf(pdf_path)
         if result:
+            # Without an order number, only identical files prove a duplicate.
+            key = result.order_number or "pdf:" + hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+            details = result._exercise_details()
+            previous = seen.get(key)
+            if previous is not None:
+                if previous._exercise_details() != details:
+                    raise InputDataError(
+                        f"Conflicting confirmations for options order {result.order_number}: "
+                        f"{previous.source_file} and {pdf_path.name}. Check both before filing."
+                    )
+                print(
+                    f"  Warning: skipping {pdf_path.name}, a duplicate of {previous.source_file}."
+                )
+                continue
+            match = by_details.get(details)
+            if match is not None and not (match.order_number and result.order_number):
+                raise InputDataError(
+                    f"{match.source_file} and {pdf_path.name} show identical options exercise "
+                    f"details for {result.exercise_date}, but at least one order number is missing. "
+                    "Check for duplicate PDFs. For separate exercises, supply confirmations "
+                    "with distinct order numbers."
+                )
+            seen[key] = result
+            by_details[details] = result
             exercises.append(result)
             print(
                 f"  {result.exercise_date} | {result.exercise_type} | "

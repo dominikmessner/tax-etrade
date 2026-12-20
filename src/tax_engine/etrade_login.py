@@ -76,26 +76,18 @@ def login() -> None:
         print(f"Navigating to {TARGET_URL}")
         page.goto(TARGET_URL)
 
-        # Check if we are redirected to login
-        # The URL might change immediately, so we wait a bit or check current url
-        time.sleep(2)
-
-        if "login" in page.url:
-            print("Login required. Please log in manually in the browser window.")
-            print("Waiting for successful login...")
-
-            try:
-                page.wait_for_url(
-                    lambda url: "stockplan" in url and "login" not in url,
-                    timeout=LOGIN_TIMEOUT_MS,
-                )
-                print("Login detected!")
-            except Exception as e:
-                browser.close()
-                raise SessionError(
-                    f"No login within {LOGIN_TIMEOUT_MS // 60_000} minutes; "
-                    f"{SESSION_FILE} was left unchanged."
-                ) from e
+        print("Please log in and open Benefit History in the browser window.")
+        # The Stock Plan URL can appear before the redirect to login.
+        try:
+            page.get_by_role("button", name="Download", exact=True).wait_for(
+                state="visible", timeout=LOGIN_TIMEOUT_MS
+            )
+        except Exception as e:
+            browser.close()
+            raise SessionError(
+                f"No login within {LOGIN_TIMEOUT_MS // 60_000} minutes or Benefit History "
+                f"did not load; {SESSION_FILE} was left unchanged."
+            ) from e
 
         print("Successfully on the Stock Plan page.")
 

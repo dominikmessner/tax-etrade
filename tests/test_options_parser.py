@@ -10,6 +10,10 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
+
+from tax_engine.loaders import InputDataError, load_options_stock_events
+from tax_engine.models import EventType
 from tax_engine.options_parser import load_options_events, parse_options_pdf
 
 # =============================================================================
@@ -304,6 +308,59 @@ class TestLoadOptionsEvents:
 
         result = load_options_events(options_dir)
         assert result == []
+
+    def test_duplicate_order_counts_exercise_and_sale_once(self, tmp_path):
+        (tmp_path / "timestamp.pdf").write_bytes(b"original")
+        (tmp_path / "id.pdf").write_bytes(b"reissued")
+        with patch(
+            "pdfplumber.open", return_value=_make_mock_pdf(SAME_DAY_SALE_TEXT, SAME_DAY_SALE_TABLES)
+        ):
+            events = load_options_stock_events(tmp_path)
+        assert [e.event_type for e in events] == [EventType.EXERCISE, EventType.SELL]
+
+    def test_identical_files_without_order_number_count_once(self, tmp_path):
+        (tmp_path / "a.pdf").write_bytes(b"original")
+        (tmp_path / "b.pdf").write_bytes(b"original")
+        text = CASH_EXERCISE_TEXT.replace("Order Number 11111111", "")
+        with patch("pdfplumber.open", return_value=_make_mock_pdf(text, CASH_EXERCISE_TABLES)):
+            assert len(load_options_events(tmp_path)) == 1
+
+    @pytest.mark.parametrize("numbers", [("", ""), ("", "111"), ("111", "")])
+    def test_ambiguous_exercises_stop_calculation(self, tmp_path, numbers):
+        (tmp_path / "a.pdf").write_bytes(b"original")
+        (tmp_path / "b.pdf").write_bytes(b"reissued")
+        docs = [
+            _make_mock_pdf(CASH_EXERCISE_TEXT.replace("11111111", number), CASH_EXERCISE_TABLES)
+            for number in numbers
+        ]
+        with (
+            patch("pdfplumber.open", side_effect=docs),
+            pytest.raises(InputDataError, match=r"a\.pdf and b\.pdf.*order number is missing"),
+        ):
+            load_options_events(tmp_path)
+
+    def test_matching_exercises_with_distinct_orders_count_separately(self, tmp_path):
+        (tmp_path / "a.pdf").write_bytes(b"first")
+        (tmp_path / "b.pdf").write_bytes(b"second")
+        docs = [
+            _make_mock_pdf(CASH_EXERCISE_TEXT.replace("11111111", number), CASH_EXERCISE_TABLES)
+            for number in ("111", "222")
+        ]
+        with patch("pdfplumber.open", side_effect=docs):
+            assert len(load_options_events(tmp_path)) == 2
+
+    def test_conflicting_order_stops_calculation(self, tmp_path):
+        (tmp_path / "a.pdf").write_bytes(b"original")
+        (tmp_path / "b.pdf").write_bytes(b"correction")
+        docs = [
+            _make_mock_pdf(CASH_EXERCISE_TEXT, tables)
+            for tables in (CASH_EXERCISE_TABLES, SAME_DAY_SALE_TABLES)
+        ]
+        with (
+            patch("pdfplumber.open", side_effect=docs),
+            pytest.raises(InputDataError, match="11111111"),
+        ):
+            load_options_events(tmp_path)
 
     def test_load_multiple_pdfs_sorted_by_date(self, tmp_path):
         """Multiple PDFs are loaded and sorted by exercise date."""

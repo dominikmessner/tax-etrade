@@ -128,15 +128,37 @@ class TestRsuFromBenefitHistory:
             (Decimal("60.00"), (6,)),
         ]
 
-    def test_pdfs_the_workbook_does_not_list_fail(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("filename_date", ["2021-05-17", "2021-02-30"])
+    def test_coverage_uses_printed_release_date(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename_date: str
+    ) -> None:
+        _write_workbook(tmp_path / ESPP_FILE, _vest_rows(1, 1, "05/15/2021", 63.0, 2940.84))
+        folder = tmp_path / RSU_DIR
+        folder.mkdir()
+        (folder / f"RSU_Confirmation_{filename_date}_1.pdf").write_bytes(b"%PDF")
+        monkeypatch.setattr(
+            "tax_engine.loaders.parse_rsu_pdf", lambda path: _workbook_vest(date(2021, 5, 15))
+        )
+        assert len(load_rsu_events_for(tmp_path)) == 1
+
+    def test_pdfs_the_workbook_does_not_list_fail(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         _write_workbook(tmp_path / ESPP_FILE, _vest_rows(1, 1, "05/15/2021", 63.0, 2940.84))
         rsu = tmp_path / RSU_DIR
         rsu.mkdir()
         (rsu / "RSU_Confirmation_2021-05-15_1.pdf").write_bytes(b"%PDF")
         (rsu / "RSU_Confirmation_2026-03-05_2.pdf").write_bytes(b"%PDF")
 
-        with pytest.raises(InputDataError, match="2026-03-05"):
+        with pytest.raises(InputDataError, match="Cannot verify"):
             load_rsu_events_for(tmp_path)
+        monkeypatch.setattr(
+            "tax_engine.loaders.parse_rsu_pdf", lambda path: _workbook_vest(date(2026, 3, 5))
+        )
+        with pytest.raises(InputDataError, match="2026-03-05") as error:
+            load_rsu_events_for(tmp_path)
+        assert "duplicate confirmation PDFs" in str(error.value)
+        assert "tax-download-espp" in str(error.value)
 
     def test_pdfs_the_workbook_lists_pass(self, tmp_path: Path) -> None:
         _write_workbook(tmp_path / ESPP_FILE, _vest_rows(1, 1, "05/15/2021", 63.0, 2940.84))
@@ -274,6 +296,12 @@ def fake_rsu_pdfs(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
 
 
 class TestAttachConfirmations:
+    def test_second_pass_reserves_already_cited_pdf(self, fake_rsu_pdfs: Path) -> None:
+        events = [_workbook_vest(date(2025, 5, 15)) for _ in range(2)]
+        assert attach_confirmations(events, fake_rsu_pdfs) == 1
+        assert attach_confirmations(events, fake_rsu_pdfs) == 0
+        assert events[1].source_document == WORKBOOK
+
     def test_matching_pdf_replaces_the_workbook_citation(self, fake_rsu_pdfs: Path) -> None:
         event = _workbook_vest(date(2025, 5, 15))
 

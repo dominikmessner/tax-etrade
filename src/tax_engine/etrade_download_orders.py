@@ -31,6 +31,7 @@ BENEFIT_TYPES = {
     "G": "Stock Options",
 }
 EXECUTED = "Order Executed"
+EXECUTED_STATUSES = {"settled", "executed", "filled", "partially filled", "partially executed"}
 
 
 def _decimal(raw: object, what: str, trade_id: object) -> Decimal:
@@ -70,7 +71,20 @@ def orders_from_api(records: list[dict[str, Any]]) -> list[dict[str, str]]:
         trade_id = order.get("tradeId")
         fills = [h for h in order.get("orderHistory") or [] if h.get("transaction") == EXECUTED]
         if not fills:
-            print(f"  Skipping order {trade_id}: never executed (status {order.get('status')!r})")
+            status = order.get("status")
+            raw_price = order.get("executedPrice")
+            try:
+                price = Decimal(str(raw_price))
+            except InvalidOperation:
+                price = Decimal(0)
+            if str(status).strip().lower() in EXECUTED_STATUSES or (
+                price.is_finite() and price > 0
+            ):
+                raise DownloadError(
+                    f"order {trade_id}: no executions in order history despite status "
+                    f"{status!r} and executedPrice {raw_price!r}; {OUTPUT_FILE} was left unchanged."
+                )
+            print(f"  Skipping order {trade_id}: never executed (status {status!r})")
             continue
 
         plan_type = order.get("planType")

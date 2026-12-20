@@ -21,6 +21,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import Locator, Page, Request, Response, sync_playwright
 
 SESSION_FILE = Path("input/etrade_session.json")
@@ -37,6 +38,7 @@ RELOGIN_SETTLE_SECONDS = 5
 MAX_RELOGINS = 10
 # Pause between PDF downloads so we do not hammer E-Trade's document service.
 REQUEST_DELAY_SECONDS = 5
+PDF_ATTEMPTS = 3
 
 ETRADE_ORIGIN = "https://us.etrade.com"
 CONFIRMATIONS_API = "/webapisp/stockplan/ah/confirmations.json"
@@ -424,10 +426,17 @@ def download_confirmations(
         i = 0
         while i < len(missing):
             doc_id, _, name = missing[i]
-            if i:
-                time.sleep(REQUEST_DELAY_SECONDS)
             try:
+                if i:
+                    page.wait_for_timeout(REQUEST_DELAY_SECONDS * 1000)
                 _fetch_pdf(page, pdf_url(benefit_type, employee_id, doc_id), output_dir / name)
+            except PlaywrightError as e:
+                if page.is_closed():
+                    raise SessionError("Browser closed; stopping confirmation downloads.") from e
+                failures += 1
+                print(f"  ERROR: {name} failed after {PDF_ATTEMPTS} download attempts.")
+                i += 1
+                continue
             except DownloadError as e:
                 if not _session_ended(page, section, e):
                     failures += 1
@@ -464,8 +473,18 @@ def download_confirmations(
 def _fetch_pdf(page: Page, url: str, file_path: Path) -> None:
     """Fetch one PDF with the browser session's cookies and save it to ``file_path``."""
     print(f"Downloading {file_path.name}...")
-    response = page.context.request.get(url)
-    body = response.body()
+    for attempt in range(1, PDF_ATTEMPTS + 1):
+        try:
+            response = page.context.request.get(url)
+            body = response.body()
+            break
+        except PlaywrightError:
+            if page.is_closed() or attempt == PDF_ATTEMPTS:
+                raise
+            print(
+                f"  Request failed for {file_path.name}; retrying ({attempt + 1}/{PDF_ATTEMPTS})."
+            )
+            page.wait_for_timeout(REQUEST_DELAY_SECONDS * 1000)
     if not response.ok or not body.startswith(b"%PDF"):
         raise DownloadError(
             f"{file_path.name}: HTTP {response.status}, {len(body)} bytes "

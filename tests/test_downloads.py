@@ -9,10 +9,12 @@ launches, which is enough to exercise the failure paths.
 from datetime import date
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pandas as pd
 import pytest
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
 from tax_engine import download_all, etrade_common, etrade_login
 from tax_engine.etrade_common import DownloadError, SessionError, run_download
@@ -310,8 +312,24 @@ class TestOrdersFromApi:
         with pytest.raises(DownloadError, match="unknown plan type 'X'"):
             orders_from_api([_order(5, [("20230816093000", "77.0", "45.49")], plan_type="X")])
 
-    def test_skips_orders_that_never_executed(self) -> None:
-        assert orders_from_api([_order(6, [])]) == []
+    @pytest.mark.parametrize(("status", "price"), [("Canceled", "--"), ("Open", "0.0")])
+    def test_skips_orders_that_never_executed(self, status: str, price: str) -> None:
+        order = _order(6, [], price=price)
+        order["status"] = status
+        assert orders_from_api([order]) == []
+
+    def test_settled_order_without_history_stops_download(self) -> None:
+        valid = _order(5, [("20230816093000", "77.0", "45.49")])
+        settled = _order(6, [], price="--")
+        del settled["orderHistory"]
+        with pytest.raises(DownloadError, match="order 6: no executions.*Settled"):
+            orders_from_api([valid, settled])
+
+    def test_execution_price_without_recognized_fills_stops_download(self) -> None:
+        order = _order(6, [])
+        order["status"] = "Canceled"
+        with pytest.raises(DownloadError, match="order 6: no executions.*45.49"):
+            orders_from_api([order])
 
     def test_fills_on_several_days_use_the_first_and_warn(
         self, capsys: pytest.CaptureFixture[str]
@@ -376,6 +394,70 @@ class TestConfirmationFiles:
         assert etrade_common.parse_api_date(raw) == expected
 
 
+@pytest.mark.parametrize("timeouts", [1, 3])
+def test_pdf_timeout_retries_and_continues(tmp_path: Path, timeouts: int) -> None:
+    data = {
+        "confirmation": {
+            "confirmations": [
+                {"confirmationDate": "05/15/2025", "confirmationId": str(i)} for i in (1, 2)
+            ]
+        }
+    }
+    history = (date(2025, 1, 1), {"encryptedEmployeeId": "test"}, data)
+    response = Mock(ok=True)
+    response.body.return_value = b"%PDF-test"
+    with (
+        patch.object(etrade_common, "stockplan_page") as browser,
+        patch.object(etrade_common, "fetch_history", return_value=history),
+        patch.object(etrade_common, "REQUEST_DELAY_SECONDS", 0),
+    ):
+        page = browser.return_value.__enter__.return_value
+        page.is_closed.return_value = False
+        get = page.context.request.get
+        get.side_effect = [PlaywrightTimeout("timeout") for _ in range(timeouts)] + [
+            response,
+            response,
+        ]
+
+        def download() -> list[Path]:
+            return etrade_common.download_confirmations(
+                benefit_type="RS", output_dir=tmp_path, filename_prefix="RSU", label="RSU"
+            )
+
+        if timeouts == 3:
+            with pytest.raises(DownloadError, match="1 of 2"):
+                download()
+            assert not (tmp_path / "RSU_2025-05-15_1.pdf").exists()
+        else:
+            assert len(download()) == 2
+            assert (tmp_path / "RSU_2025-05-15_1.pdf").exists()
+        assert (tmp_path / "RSU_2025-05-15_2.pdf").read_bytes() == b"%PDF-test"
+
+
+def test_browser_close_stops_pdf_retries_and_remaining_files(tmp_path: Path) -> None:
+    data = {
+        "confirmation": {
+            "confirmations": [
+                {"confirmationDate": "05/15/2025", "confirmationId": str(i)} for i in (1, 2)
+            ]
+        }
+    }
+    history = (date(2025, 1, 1), {"encryptedEmployeeId": "test"}, data)
+    with (
+        patch.object(etrade_common, "stockplan_page") as browser,
+        patch.object(etrade_common, "fetch_history", return_value=history),
+    ):
+        page = browser.return_value.__enter__.return_value
+        page.is_closed.return_value = True
+        page.context.request.get.side_effect = PlaywrightError("closed")
+        with pytest.raises(SessionError, match="Browser closed"):
+            etrade_common.download_confirmations(
+                benefit_type="RS", output_dir=tmp_path, filename_prefix="RSU", label="RSU"
+            )
+        page.context.request.get.assert_called_once()
+        page.wait_for_timeout.assert_not_called()
+
+
 class FakeLoginBrowser:
     """Stands in for sync_playwright() in etrade_login: records how the context is made."""
 
@@ -412,9 +494,14 @@ class FakeLoginBrowser:
     def goto(self, _url: str) -> None:
         pass
 
-    def wait_for_url(self, _predicate: object, timeout: int) -> None:
+    def get_by_role(self, role: str, *, name: str, exact: bool) -> "FakeLoginBrowser":
+        assert (role, name, exact) == ("button", "Download", True)
+        return self
+
+    def wait_for(self, *, state: str, timeout: int) -> None:
+        assert state == "visible"
         if not self.logs_in:
-            raise TimeoutError
+            raise PlaywrightTimeout("not ready")
         self.url = "https://us.etrade.com/etx/sp/stockplan#/myAccount/benefitHistory"
 
     def storage_state(self, path: str) -> None:
@@ -451,6 +538,7 @@ class TestLogin:
         session: Path,
     ) -> None:
         fake = FakeLoginBrowser(logs_in=False)
+        fake.url = etrade_login.TARGET_URL  # The login redirect hasn't started yet.
         monkeypatch.setattr(etrade_login, "sync_playwright", fake)
 
         assert etrade_login.main() == 1

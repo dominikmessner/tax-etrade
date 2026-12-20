@@ -15,8 +15,9 @@ from pathlib import Path
 import pandas as pd
 
 from .models import EventType, StockEvent
+from .models import InputDataError as InputDataError
 from .options_parser import load_options_events
-from .rsu_parser import load_rsu_events
+from .rsu_parser import load_rsu_events, parse_rsu_pdf
 
 DEFAULT_INPUT_DIR = Path("input")
 
@@ -32,10 +33,6 @@ RSU_SHEET = "Restricted Stock"
 CENT = Decimal("0.01")
 
 _MISSING_CELL_MARKERS = ("", "--", "N/A", "nan", "None")
-
-
-class InputDataError(ValueError):
-    """A downloaded file contains a transaction that cannot be used as-is."""
 
 
 def _is_blank(raw: object) -> bool:
@@ -319,25 +316,43 @@ def _check_workbook_covers_pdfs(events: list[StockEvent], excel_path: Path, rsu_
     downloaded before the latest vest. Those releases would otherwise be left
     out of the cost basis without a word.
 
-    Only PDFs named by tax-download-rsu are counted; the check reads file
-    names, not PDFs, so it costs nothing on every run.
+    Use filenames for the common case. A confirmation date can be later
+    than the release, so check the printed dates before reporting a gap.
     """
     if not rsu_dir.is_dir():
         return
-    pdfs: Counter[date] = Counter()
+    by_date: dict[date | None, list[Path]] = {}
     for path in rsu_dir.glob("*.pdf"):
         match = _RSU_PDF_NAME.match(path.stem)
-        if match:
-            pdfs[date.fromisoformat(match.group(1))] += 1
+        if not match:
+            continue
+        try:
+            day = date.fromisoformat(match.group(1))
+        except ValueError:
+            day = None
+        by_date.setdefault(day, []).append(path)
     releases = Counter(e.event_date for e in events)
+    pdfs: Counter[date] = Counter()
+    for day, paths in by_date.items():
+        if day is not None and len(paths) <= releases[day]:
+            pdfs[day] += len(paths)
+            continue
+        for path in paths:
+            release = parse_rsu_pdf(path)
+            if release is None:
+                raise InputDataError(
+                    f"Cannot verify the release date in {path} against {excel_path}. "
+                    "Check the confirmation PDF or download it again."
+                )
+            pdfs[release.event_date] += 1
     uncovered = sorted(d for d, n in pdfs.items() if n > releases[d])
     if uncovered:
         listing = ", ".join(f"{d} ({pdfs[d]} PDF(s), {releases[d]} release(s))" for d in uncovered)
         raise InputDataError(
-            f"{rsu_dir} has release confirmations that {excel_path} (sheet '{RSU_SHEET}') "
-            f"does not list: {listing}.\nThe workbook is probably older than those "
-            "releases. Re-download the Benefit History (tax-download-espp) before "
-            "calculating tax; otherwise those vests are left out of the cost basis."
+            f"{rsu_dir} has more confirmations than releases in {excel_path} "
+            f"(sheet '{RSU_SHEET}'): {listing}.\nCheck for duplicate confirmation PDFs. "
+            "If the workbook is missing releases, download an updated Benefit History "
+            "with tax-download-espp."
         )
 
 
