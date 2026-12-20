@@ -23,7 +23,7 @@ from pathlib import Path
 import pdfplumber
 
 from .evidence import TABULAR_SUFFIXES, relevant_events
-from .loaders import ESPP_CONFIRMATIONS_DIR, RSU_DIR
+from .loaders import ESPP_CONFIRMATIONS_DIR, RSU_DIR, iso_date_or_none
 from .models import EventType, ProcessedEvent, StockEvent
 from .rsu_parser import parse_rsu_pdf
 
@@ -144,16 +144,13 @@ def _candidate_pdfs(folder: Path, dates: set[date]) -> list[Path]:
     """PDFs in ``folder`` that may confirm an event on one of ``dates``."""
     if not folder.is_dir():
         return []
-    wanted = {d.isoformat() for d in with_lag(dates)}
+    wanted = with_lag(dates)
     candidates = []
     for path in sorted(folder.glob("*.pdf")):
         match = _FILE_DATE.search(path.stem)
         # Files we did not name ourselves are read too; they may be on any date.
-        try:
-            day = date.fromisoformat(match.group(1)) if match else None
-        except ValueError:
-            day = None
-        if day is None or day.isoformat() in wanted:
+        day = iso_date_or_none(match.group(1)) if match else None
+        if day is None or day in wanted:
             candidates.append(path)
     return candidates
 

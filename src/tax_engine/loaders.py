@@ -305,6 +305,14 @@ def load_rsu_events_for(input_dir: Path) -> list[StockEvent]:
     return load_rsu_events(input_dir / RSU_DIR)
 
 
+def iso_date_or_none(text: str) -> date | None:
+    """Parse the YYYY-MM-DD date from a file name, or None if it is not a real date."""
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
 # "RSU_Confirmation_2021-05-15_50708666.pdf" -> "2021-05-15"
 _RSU_PDF_NAME = re.compile(r"^RSU_Confirmation_(\d{4}-\d{2}-\d{2})_\d+$")
 
@@ -324,13 +332,8 @@ def _check_workbook_covers_pdfs(events: list[StockEvent], excel_path: Path, rsu_
     by_date: dict[date | None, list[Path]] = {}
     for path in rsu_dir.glob("*.pdf"):
         match = _RSU_PDF_NAME.match(path.stem)
-        if not match:
-            continue
-        try:
-            day = date.fromisoformat(match.group(1))
-        except ValueError:
-            day = None
-        by_date.setdefault(day, []).append(path)
+        if match:
+            by_date.setdefault(iso_date_or_none(match.group(1)), []).append(path)
     releases = Counter(e.event_date for e in events)
     pdfs: Counter[date] = Counter()
     for day, paths in by_date.items():
