@@ -143,7 +143,7 @@ class TaxEngine:
         self.state.total_shares -= shares_sold
         self.state.total_portfolio_cost_eur -= cost_removed
 
-        if self.state.total_shares <= _ZERO_POSITION_THRESHOLD:
+        if self.state.total_shares < _ZERO_POSITION_THRESHOLD:
             self.state.total_shares = Decimal("0")
             self.state.avg_cost_eur = Decimal("0")
             self.state.total_portfolio_cost_eur = Decimal("0")

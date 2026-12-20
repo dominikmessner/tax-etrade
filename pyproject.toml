@@ -23,6 +23,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
+    "hypothesis>=6.100",
     "mypy>=1.14.0",
     "pandas-stubs>=2.2.0",
     "pre-commit>=4.0.0",

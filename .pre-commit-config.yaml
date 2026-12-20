@@ -21,5 +21,6 @@ repos:
       - id: mypy
         additional_dependencies:
           - pandas-stubs
+          - hypothesis
           - pytest
           - types-requests
