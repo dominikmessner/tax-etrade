@@ -36,7 +36,7 @@ dev = [
 # CLI entry points (installed as global commands)
 tax-engine = "tax_engine.cli_main:main"
 tax-demo = "tax_engine.cli_demo:main"
-tax-login = "tax_engine.etrade_login:login"
+tax-login = "tax_engine.etrade_login:main"
 tax-download = "tax_engine.download_all:main"
 tax-download-espp = "tax_engine.etrade_download_espp:main"
 tax-download-orders = "tax_engine.etrade_download_orders:main"

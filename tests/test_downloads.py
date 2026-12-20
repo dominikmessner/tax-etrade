@@ -14,7 +14,7 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 
-from tax_engine import download_all, etrade_common
+from tax_engine import download_all, etrade_common, etrade_login
 from tax_engine.etrade_common import DownloadError, SessionError, run_download
 from tax_engine.etrade_download_espp import main as espp_main
 from tax_engine.etrade_download_options import main as options_main
@@ -355,3 +355,87 @@ class TestConfirmationFiles:
     )
     def test_parse_api_date(self, raw: object, expected: date | None) -> None:
         assert etrade_common.parse_api_date(raw) == expected
+
+
+class FakeLoginBrowser:
+    """Stands in for sync_playwright() in etrade_login: records how the context is made."""
+
+    def __init__(self, logs_in: bool) -> None:
+        self.logs_in = logs_in
+        self.context_kwargs: dict[str, Any] = {}
+        self.url = "https://us.etrade.com/etx/pxy/login"
+        self.saved_to: str | None = None
+
+    # sync_playwright() context manager and p.chromium.launch()
+    def __call__(self) -> "FakeLoginBrowser":
+        return self
+
+    def __enter__(self) -> "FakeLoginBrowser":
+        self.chromium = self
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        pass
+
+    def launch(self, **_: object) -> "FakeLoginBrowser":
+        return self
+
+    def new_context(self, **kwargs: Any) -> "FakeLoginBrowser":
+        self.context_kwargs = kwargs
+        return self
+
+    def add_init_script(self, _script: str) -> None:
+        pass
+
+    def new_page(self) -> "FakeLoginBrowser":
+        return self
+
+    def goto(self, _url: str) -> None:
+        pass
+
+    def wait_for_url(self, _predicate: object, timeout: int) -> None:
+        if not self.logs_in:
+            raise TimeoutError
+        self.url = "https://us.etrade.com/etx/sp/stockplan#/myAccount/benefitHistory"
+
+    def storage_state(self, path: str) -> None:
+        self.saved_to = path
+
+    def close(self) -> None:
+        pass
+
+
+class TestLogin:
+    @pytest.fixture()
+    def session(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+        monkeypatch.setattr("tax_engine.etrade_login.time.sleep", lambda _s: None)
+        path = tmp_path / "etrade_session.json"
+        path.write_text("{}")  # an old, possibly flagged session
+        monkeypatch.setattr("tax_engine.etrade_login.SESSION_FILE", path)
+        return path
+
+    def test_starts_without_the_saved_session(
+        self, monkeypatch: pytest.MonkeyPatch, session: Path
+    ) -> None:
+        fake = FakeLoginBrowser(logs_in=True)
+        monkeypatch.setattr(etrade_login, "sync_playwright", fake)
+
+        assert etrade_login.main() == 0
+
+        assert "storage_state" not in fake.context_kwargs
+        assert fake.saved_to == str(session)
+
+    def test_timeout_fails_and_keeps_the_session_file(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        session: Path,
+    ) -> None:
+        fake = FakeLoginBrowser(logs_in=False)
+        monkeypatch.setattr(etrade_login, "sync_playwright", fake)
+
+        assert etrade_login.main() == 1
+
+        assert "No login within" in capsys.readouterr().out
+        assert fake.saved_to is None
+        assert session.read_text() == "{}"

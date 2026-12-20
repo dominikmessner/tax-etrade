@@ -56,6 +56,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   saved another copy under a timestamp name, and every copy was counted as a
   separate exercise and sale. The download now warns about PDFs in the folder
   that E-Trade does not list
+- `tax-login` starts from a clean browser instead of the saved session. Reusing it
+  could send a flagged bot-detection cookie, after which the login page never
+  finished loading. A login that times out now fails (exit code 1), so
+  `tax-download` stops instead of running every step without a session
 
 ## [0.1.0] - 2026-02-05
 
