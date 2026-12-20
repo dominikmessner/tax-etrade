@@ -54,7 +54,7 @@ Start the download assistant (it opens the browser inside the container):
 uv run tax-download
 ```
 
-Use the assistant to log in to E-Trade and download the required files (ESPP history, Orders, RSU confirmations).
+Use the assistant to log in to E-Trade and download the required files (Benefit History, Orders, options confirmations).
 
 ## Developer Quick Start
 
@@ -85,14 +85,14 @@ To automate downloading transaction history from E-Trade:
     ```bash
     uv run tax-download
     ```
-    This will guide you through login and automatically download all required files (ESPP history, Orders, and RSU confirmations).
+    This will guide you through login and automatically download all required files: the Benefit History workbook (ESPP purchases and RSU releases), the sell orders and any options exercise confirmations. RSU release and ESPP purchase confirmation PDFs are not needed for the calculation; building a bundle offers to download the ones it cites (see [Filing a Single Tax Year](#filing-a-single-tax-year)).
 
     Alternatively, you can run individual tasks:
     ```bash
     uv run tax-login
     uv run tax-download-espp
     uv run tax-download-orders
-    uv run tax-download-rsu
+    uv run tax-download-rsu        # every RSU release confirmation (optional)
     uv run tax-download-options
     ```
 
@@ -100,10 +100,11 @@ To automate downloading transaction history from E-Trade:
 
     | Path | Contents | Required |
     |------|----------|----------|
-    | `input/espp/BenefitHistory.xlsx` | ESPP purchases | only if you have ESPP |
+    | `input/espp/BenefitHistory.xlsx` | ESPP purchases and RSU releases | if you have ESPP or RSUs |
     | `input/orders/orders.xlsx` | Sell orders | only if you sold shares |
-    | `input/rsu/*.pdf` | RSU release confirmations | only if you have RSUs |
     | `input/options/*.pdf` | Options exercise confirmations | only if you have options |
+    | `input/rsu/*.pdf` | RSU release confirmations | no: evidence for the bundle; read as data only if the workbook has no "Restricted Stock" sheet |
+    | `input/espp/confirmations/*.pdf` | ESPP purchase confirmations | no: evidence for the bundle |
     | `input/etrade_session.json` | Your logged-in E-Trade session (cookies) | created by `tax-login` |
 
     Any combination works; the engine simply skips sources that are not present.
@@ -149,6 +150,14 @@ document behind a cover sheet carrying its Beleg-Nr. Each row of the transaction
 ledger in the report cites that number, so the Finanzamt can follow any figure back
 to its document. A ZIP of the folder is written next to it.
 
+RSU releases and ESPP purchases come from the Benefit History workbook. For each,
+E-Trade also has a confirmation PDF, which is stronger evidence than a row of the
+workbook. After the calculation, the bundle step lists the releases and purchases
+it relies on that have no PDF in `input/` yet and asks whether to download them
+(this needs a valid E-Trade login). A PDF is cited only if it shows the same date,
+share count and market value as the workbook; transactions without one cite their
+workbook rows.
+
 Useful flags:
 
 | Flag | Effect |
@@ -157,6 +166,8 @@ Useful flags:
 | `--no-bundle` | Just print the report and write a single PDF |
 | `--output-dir DIR` | Write the bundle somewhere other than `./output` |
 | `--no-zip` | Skip the ZIP archive |
+| `--fetch-confirmations` | Download the confirmation PDFs the bundle cites without asking |
+| `--no-fetch-confirmations` | Never offer the download; cite workbook rows where no PDF is on disk |
 
 ### Why documents from earlier years are in the bundle
 

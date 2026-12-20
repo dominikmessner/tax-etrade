@@ -1,5 +1,11 @@
 """
-Run the complete E-Trade download sequence: login, then every data source.
+Run the complete E-Trade download sequence: login, then every data source the
+tax calculation reads.
+
+RSU release and ESPP purchase confirmation PDFs are not part of it: the
+calculation reads those transactions from the Benefit History workbook, and
+building a bundle offers to fetch the PDFs it cites (``tax-download-rsu``
+still downloads all RSU confirmations).
 
 Each download step is independent; a failure in one is reported and the
 remaining steps still run.
@@ -11,13 +17,11 @@ from collections.abc import Callable
 from .etrade_download_espp import download_benefit_history
 from .etrade_download_options import download_options_confirmations
 from .etrade_download_orders import download_orders
-from .etrade_download_rsu import download_rsu_confirmations
 from .etrade_login import login
 
 DOWNLOAD_STEPS: list[tuple[str, Callable[[], None]]] = [
     ("Download ESPP History", download_benefit_history),
     ("Download Orders History", download_orders),
-    ("Download RSU Confirmations", download_rsu_confirmations),
     ("Download Options Confirmations", download_options_confirmations),
 ]
 

@@ -14,7 +14,7 @@ The cost basis is the value at which the shares are deemed acquired for capital-
 
 | Acquisition | Cost basis used | E-Trade source field |
 |-------------|-----------------|----------------------|
-| **RSU Vesting** | FMV at vesting | `Market Value Per Share` (release confirmation PDF) |
+| **RSU Vesting** | FMV at vesting | `Taxable Gain` ÷ `Released Qty` of the release (BenefitHistory.xlsx, "Restricted Stock" sheet); equals `Market Value Per Share` on the release confirmation PDF |
 | **ESPP Purchase** | FMV on the purchase date, **not** the discounted price paid | `Purchase Date FMV` (BenefitHistory.xlsx) |
 | **Options Exercise** | FMV at exercise, **not** the strike price | `Exercise Market Value` (exercise confirmation PDF) |
 

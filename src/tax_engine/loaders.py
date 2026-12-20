@@ -19,10 +19,15 @@ from .rsu_parser import load_rsu_events
 DEFAULT_INPUT_DIR = Path("input")
 
 # Paths relative to the input directory, as written by the download scripts.
+# The Benefit History workbook holds the ESPP purchases and the RSU releases.
 ESPP_FILE = Path("espp") / "BenefitHistory.xlsx"
 ORDERS_FILE = Path("orders") / "orders.xlsx"
 RSU_DIR = Path("rsu")
 OPTIONS_DIR = Path("options")
+ESPP_CONFIRMATIONS_DIR = Path("espp") / "confirmations"
+
+RSU_SHEET = "Restricted Stock"
+CENT = Decimal("0.01")
 
 _MISSING_CELL_MARKERS = ("", "--", "N/A", "nan", "None")
 
@@ -139,6 +144,110 @@ def load_espp_events_from_excel(excel_path: Path) -> list[StockEvent]:
 
     events.sort(key=lambda x: x.event_date)
     return events
+
+
+def load_rsu_events_from_benefit_history(excel_path: Path) -> list[StockEvent] | None:
+    """
+    Load RSU releases from the "Restricted Stock" sheet of the Benefit History
+    workbook, or return None if the workbook or that sheet is missing.
+
+    Each release is a "Vest Schedule" row (vest date, released quantity) plus
+    the "Tax Withholding" row of the same grant and vest period, whose taxable
+    gain is the released shares at market value. The market value per share is
+    that gain divided by the shares; release confirmations quote it in whole
+    cents, so any other result means the rows do not describe one release and
+    raises InputDataError rather than guessing a price.
+    """
+    if not excel_path.exists():
+        return None
+    try:
+        df = pd.read_excel(excel_path, sheet_name=RSU_SHEET)
+    except ValueError:
+        return None
+
+    # (grant, vest period) -> [(worksheet row, taxable gain)]
+    gains: dict[tuple[str, str], list[tuple[int, Decimal | None]]] = {}
+    for i, (_, row) in enumerate(df.iterrows()):
+        if row.get("Record Type") == "Tax Withholding":
+            key = (str(row.get("Grant Number")), str(row.get("Vest Period")))
+            gains.setdefault(key, []).append((i + 2, _parse_decimal(row.get("Taxable Gain"))))
+
+    events: list[StockEvent] = []
+    problems: list[str] = []
+    for i, (_, row) in enumerate(df.iterrows()):
+        row_num = i + 2  # Excel row number (1-based + header)
+        if row.get("Record Type") != "Vest Schedule":
+            continue
+        shares = _parse_decimal(row.get("Released Qty"))
+        if shares is None or shares <= 0:
+            continue  # not released yet
+
+        grant = row.get("Grant Number")
+        event_date = _parse_date(row.get("Vest Date"), ("%m/%d/%Y", "%d-%b-%Y"))
+        if event_date is None:
+            problems.append(f"row {row_num}: unreadable Vest Date {row.get('Vest Date')!r}")
+            continue
+
+        tax_rows = gains.get((str(grant), str(row.get("Vest Period"))), [])
+        values = {gain for _, gain in tax_rows}
+        if not tax_rows or None in values:
+            problems.append(f"row {row_num}: no taxable gain for the {event_date} release")
+            continue
+        if len(values) > 1:
+            problems.append(
+                f"row {row_num}: the {event_date} release has differing taxable gains "
+                f"{sorted(v for v in values if v is not None)}"
+            )
+            continue
+        (gain,) = values
+        assert gain is not None
+        price_usd = gain / shares
+        if price_usd <= 0 or price_usd != price_usd.quantize(CENT):
+            problems.append(
+                f"row {row_num}: taxable gain {gain} / {shares} shares = {price_usd:.6f} is "
+                "not a market value in whole cents"
+            )
+            continue
+
+        events.append(
+            StockEvent(
+                event_date=event_date,
+                event_type=EventType.VEST,
+                shares=shares,
+                price_usd=price_usd.quantize(CENT),
+                notes="RSU Vest",
+                source_document=excel_path.as_posix(),
+                source_reference=f"sheet '{RSU_SHEET}', row {row_num}",
+                source_sheet=RSU_SHEET,
+                source_row=row_num,
+                source_extra_rows=tuple(r for r, _ in tax_rows),
+            )
+        )
+
+    if problems:
+        details = "\n".join(f"  {p}" for p in problems)
+        raise InputDataError(
+            f"{excel_path} (sheet '{RSU_SHEET}') has RSU releases that cannot be read:\n"
+            f"{details}\nRe-download the Benefit History (tax-download-espp) before "
+            "calculating tax; skipping them would leave vests out of the cost basis."
+        )
+    events.sort(key=lambda x: x.event_date)
+    return events
+
+
+def load_rsu_events_for(input_dir: Path) -> list[StockEvent]:
+    """
+    RSU releases from the Benefit History workbook, or from the release
+    confirmation PDFs if the workbook has no "Restricted Stock" sheet.
+
+    Never both: they describe the same releases. With the workbook as the
+    source, the PDFs serve as evidence only (see confirmations.py).
+    """
+    events = load_rsu_events_from_benefit_history(input_dir / ESPP_FILE)
+    if events is not None:
+        print(f"Loaded {len(events)} RSU release(s) from the Benefit History workbook.")
+        return events
+    return load_rsu_events(input_dir / RSU_DIR)
 
 
 def load_orders_from_excel(excel_path: Path) -> list[StockEvent]:
@@ -265,6 +374,6 @@ def load_all_events(input_dir: Path = DEFAULT_INPUT_DIR) -> list[StockEvent]:
     return (
         load_espp_events_from_excel(input_dir / ESPP_FILE)
         + load_orders_from_excel(input_dir / ORDERS_FILE)
-        + load_rsu_events(input_dir / RSU_DIR)
+        + load_rsu_events_for(input_dir)
         + load_options_stock_events(input_dir / OPTIONS_DIR)
     )

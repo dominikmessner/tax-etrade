@@ -76,14 +76,18 @@ class EvidenceDocument:
         return "Supporting evidence (opening cost basis)"
 
 
-def _classify(path: str, event_type: EventType) -> str:
-    """Describe a document by its location and the events it carries."""
+def _classify(path: str, sheet: str | None, event_type: EventType) -> str:
+    """Describe a document by its location, sheet and the events it carries."""
     lowered = path.replace("\\", "/").lower()
     if "/rsu/" in lowered:
         return "RSU Release Confirmation"
     if "/options/" in lowered:
         return "Stock Option Exercise Confirmation"
+    if "/espp/" in lowered and lowered.endswith(".pdf"):
+        return "ESPP Purchase Confirmation"
     if "/espp/" in lowered:
+        if event_type == EventType.VEST:
+            return "RSU Release History (Benefit History)"
         return "ESPP Purchase History (Benefit History)"
     if "/orders/" in lowered:
         return "Sale Orders / Trade Confirmations"
@@ -105,32 +109,39 @@ class EvidenceIndex:
     missing: list[str] = field(default_factory=list)  # referenced but not on disk
     undocumented_events: int = 0  # events with no source document at all
 
-    def by_path(self, path: str) -> EvidenceDocument | None:
+    def by_path(self, path: str, sheet: str | None = None) -> EvidenceDocument | None:
+        """
+        The document for ``path``. A workbook cited from several sheets is one
+        document per sheet; pass ``sheet`` to pick one (else the first is returned).
+        """
         for doc in self.documents:
-            if doc.path == path:
+            if doc.path == path and (sheet is None or doc.sheet == sheet):
                 return doc
         return None
 
     def number_for(self, event_or_path: "ProcessedEvent | str | None") -> str:
         """Beleg-Nr. for an event's document, or "" if it has none."""
+        sheet = None
         path = event_or_path
         if isinstance(event_or_path, ProcessedEvent):
             path = event_or_path.event.source_document
+            sheet = event_or_path.event.source_sheet
         if not path:
             return ""
-        doc = self.by_path(str(path))
+        doc = self.by_path(str(path), sheet)
         return doc.number if doc else ""
 
     def citation_for(self, processed: ProcessedEvent) -> str:
         """Full citation for the report, e.g. "B-012" or "B-036, row 7"."""
         event = processed.event
-        number = self.number_for(event.source_document)
-        if not number:
+        if not event.source_document:
             return "—"
-        doc = self.by_path(str(event.source_document))
-        if doc and doc.is_tabular and event.source_reference:
-            return f"{number}, {event.source_reference}"
-        return number
+        doc = self.by_path(str(event.source_document), event.source_sheet)
+        if doc is None:
+            return "—"
+        if doc.is_tabular and event.source_reference:
+            return f"{doc.number}, {event.source_reference}"
+        return doc.number
 
     @property
     def primary(self) -> list[EvidenceDocument]:
@@ -190,7 +201,9 @@ def build_evidence_index(
         index.opening_date = supporting_events[0].event.event_date
 
     # Gather documents, remembering whether they back a transaction in the filed year.
-    collected: dict[str, EvidenceDocument] = {}
+    # A workbook cited from two sheets (ESPP purchases and RSU releases) is two
+    # documents, each with its own rows and extract.
+    collected: dict[tuple[str, str | None], EvidenceDocument] = {}
     for processed, is_primary in [(pe, False) for pe in supporting_events] + [
         (pe, True) for pe in year_events
     ]:
@@ -199,16 +212,17 @@ def build_evidence_index(
             index.undocumented_events += 1
             continue
         path = event.source_document
-        doc = collected.get(path)
+        key = (path, event.source_sheet)
+        doc = collected.get(key)
         if doc is None:
             doc = EvidenceDocument(
                 number="",
                 path=path,
-                kind=_classify(path, event.event_type),
+                kind=_classify(path, event.source_sheet, event.event_type),
                 first_date=event.event_date,
                 last_date=event.event_date,
             )
-            collected[path] = doc
+            collected[key] = doc
         doc.first_date = min(doc.first_date, event.event_date)
         doc.last_date = max(doc.last_date, event.event_date)
         doc.event_count += 1
@@ -218,11 +232,12 @@ def build_evidence_index(
             doc.references.append(event.source_reference)
         if event.source_sheet and doc.sheet is None:
             doc.sheet = event.source_sheet
-        if event.source_row is not None:
-            if event.source_row not in doc.rows:
-                doc.rows.append(event.source_row)
-            if is_primary and event.source_row not in doc.primary_rows:
-                doc.primary_rows.append(event.source_row)
+        rows = [] if event.source_row is None else [event.source_row]
+        for row in rows + list(event.source_extra_rows):
+            if row not in doc.rows:
+                doc.rows.append(row)
+            if is_primary and row not in doc.primary_rows:
+                doc.primary_rows.append(row)
 
     # Single-transaction documents first (chronologically), workbooks last.
     single = sorted(
@@ -230,14 +245,15 @@ def build_evidence_index(
         key=lambda d: (d.first_date, d.name),
     )
     tabular = sorted(
-        (d for d in collected.values() if d.is_tabular), key=lambda d: (d.first_date, d.name)
+        (d for d in collected.values() if d.is_tabular),
+        key=lambda d: (d.first_date, d.name, d.sheet or ""),
     )
 
     for offset, doc in enumerate(single + tabular, start=start_number):
         doc.number = f"B-{offset:03d}"
         doc.rows.sort()
         doc.primary_rows.sort()
-        if not doc.exists:
+        if not doc.exists and doc.path not in index.missing:
             index.missing.append(doc.path)
 
     index.documents = single + tabular

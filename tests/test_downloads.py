@@ -64,7 +64,7 @@ class TestMissingSession:
         with patch.object(download_all, "login"):
             assert download_all.main() == 1
         out = capsys.readouterr().out
-        assert "Completed with 4 failed step(s)" in out
+        assert "Completed with 3 failed step(s)" in out
         assert "All tasks completed" not in out
 
 
@@ -322,7 +322,9 @@ class TestConfirmationFiles:
             [{"confirmationDate": "11/15/2021", "confirmationId": "55508531"}],
             "RSU_Confirmation",
         )
-        assert files == [("55508531", "RSU_Confirmation_2021-11-15_55508531.pdf")]
+        assert files == [
+            ("55508531", date(2021, 11, 15), "RSU_Confirmation_2021-11-15_55508531.pdf")
+        ]
 
     def test_unreadable_entry_fails(self) -> None:
         with pytest.raises(DownloadError, match="unreadable confirmation entry"):

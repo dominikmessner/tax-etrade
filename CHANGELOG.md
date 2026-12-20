@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--no-bundle`, `--output-dir`, `--no-zip` and `--input-dir` options; menu entry 4
   builds the bundle for a year you enter
 - Stock options support, including same-day sales, and a `tax-download-options` command
+- RSU releases are read from the Benefit History workbook ("Restricted Stock"
+  sheet), so the calculation no longer needs a confirmation PDF per release.
+  `tax-download` skips the RSU confirmations; the PDFs are used as evidence only,
+  and read as data only if the workbook has no RSU sheet
+- Building a bundle offers to download the RSU release and ESPP purchase
+  confirmation PDFs it relies on and cites them instead of workbook rows
+  (`--fetch-confirmations` / `--no-fetch-confirmations` to skip the question)
 
 ### Changed
 
