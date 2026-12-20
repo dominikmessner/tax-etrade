@@ -20,7 +20,7 @@ from tax_engine.loaders import (
 from tax_engine.models import EventType, StockEvent
 
 
-def _espp_row(**overrides: object) -> dict:  # type: ignore[type-arg]
+def _espp_row(**overrides: object) -> dict[str, object]:
     return {
         "Record Type": "Purchase",
         "Purchase Date": "05-DEC-2022",
@@ -30,7 +30,7 @@ def _espp_row(**overrides: object) -> dict:  # type: ignore[type-arg]
     }
 
 
-def _write_espp(path: Path, rows: list[dict], sheet_name: str = "ESPP") -> None:  # type: ignore[type-arg]
+def _write_espp(path: Path, rows: list[dict[str, object]], sheet_name: str = "ESPP") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     pd.DataFrame(rows).to_excel(path, index=False, sheet_name=sheet_name)
 
@@ -108,7 +108,7 @@ class TestCliMain:
         with (
             patch("sys.argv", ["tax-engine", "--input-dir", str(tmp_path)]),
             patch("tax_engine.loaders.load_rsu_events", return_value=[vest]),
-            patch("tax_engine.tax_engine.TaxEngine.generate_pdf_report", return_value=True),
+            patch("tax_engine.pipeline.write_pdf", return_value=True),
         ):
             code = cli_main()
         out = capsys.readouterr().out
@@ -123,7 +123,7 @@ class TestCliMain:
         with (
             patch("sys.argv", ["tax-engine", "--input-dir", str(tmp_path)]),
             patch("tax_engine.loaders.load_rsu_events", return_value=[vest]),
-            patch("tax_engine.tax_engine.TaxEngine.generate_pdf_report", return_value=False),
+            patch("tax_engine.pipeline.write_pdf", return_value=False),
         ):
             code = cli_main()
         out = capsys.readouterr().out
@@ -172,7 +172,7 @@ class TestCliMain:
                 ["tax-engine", "--input-dir", str(tmp_path), "--year", "2021", "--no-bundle"],
             ),
             patch("tax_engine.loaders.load_rsu_events", return_value=[vest]),
-            patch("tax_engine.tax_engine.TaxEngine.generate_pdf_report", return_value=True),
+            patch("tax_engine.pipeline.write_pdf", return_value=True),
         ):
             code = cli_main()
         out = capsys.readouterr().out

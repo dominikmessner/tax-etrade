@@ -66,12 +66,28 @@ uv sync --all-extras
 uv run pre-commit install
 ```
 
-### 2. Run Demo
-To see the tax engine in action with sample data:
+### 2. Run the offline demo
+
+Install Chromium once, then run the demo:
 
 ```bash
+uv run playwright install chromium
 uv run demo.py
 ```
+
+`tax-demo` creates synthetic Excel workbooks and confirmation PDFs under
+`output/demo/demo-*/input/`. It runs the same parsers and filing command as
+`tax-engine`, with fixed exchange rates and no downloads. It never reads your
+`input/` directory. Each run gets a new folder with the report, merged PDF and ZIP.
+
+The default year (2021) covers fractional RSU vesting, sell-to-cover, ESPP,
+a cash exercise, a same-day options sale and a manual sale. Expect €165.20 in
+gains, €36.00 in losses, €35.53 KESt and 35 shares carried into 2022. Try
+`uv run tax-demo --year 2022` to see the position close at a loss.
+
+Run the same end-to-end check as CI with `uv run pytest -m e2e`. It checks
+the ledger, document citations, PDF contents and ZIP. To run the other tests
+without Chromium, use `uv run pytest -m "not e2e"`.
 
 ### 3. Fetch Your Data
 To automate downloading transaction history from E-Trade:
@@ -128,7 +144,7 @@ To file one year, pass `--year`:
 uv run main.py --year 2025
 ```
 
-This limits the calculation and the report to that year and builds a **submission
+This calculates the opening position from prior years, reports only 2025 and builds a **submission
 bundle** in `output/Steuerakt_2025/`:
 
 ```
@@ -142,7 +158,7 @@ output/Steuerakt_2025/
 │   ├── …
 │   ├── B-034_BenefitHistory_extract.pdf
 │   └── B-035_orders_extract.pdf
-└── source_data/                  ← the untouched original workbooks
+└── source_data/                  ← original workbooks and transactions.csv
 ```
 
 `Steuerakt_2025_komplett.pdf` contains a cover page, the tax report, and then every
@@ -156,7 +172,9 @@ workbook. After the calculation, the bundle step lists the releases and purchase
 it relies on that have no PDF in `input/` yet and asks whether to download them
 (this needs a valid E-Trade login). A PDF is cited only if it shows the same date,
 share count and market value as the workbook; transactions without one cite their
-workbook rows.
+workbook rows. `source_data/transactions.csv` records the exact USD to EUR rate,
+original file, sheet and row numbers for each transaction, including those behind
+the opening position. A matching PDF changes the citation, not the original source.
 
 Useful flags:
 
@@ -203,5 +221,23 @@ These Kennzahlen are shown in both the console output and the generated PDF repo
 - The session is stored in `input/etrade_session.json`. That file grants access to your brokerage account for as long as the session is valid. It is excluded from git by `.gitignore`; do not copy it anywhere else and delete it when you are done.
 
 ## How It Works
+
+The calculator handles one security per run. It rejects conflicting ticker symbols
+when the files provide them. Check files without symbols before combining them.
+
+For library use, resolve exchange rates before calculation:
+
+```python
+from tax_engine import calculate, load_all_events, resolve_fx_rates
+from tax_engine.reporting import build_year_report
+
+events = load_all_events()
+priced = resolve_fx_rates([e for e in events if e.event_date.year <= 2025])
+report = build_year_report(calculate(priced), 2025, with_evidence=True)
+```
+
+`resolve_fx_rates` returns copies and fetches missing rates in one batch. You can
+skip it if every event already has an `fx_rate`. An unpriced event now raises
+`InputDataError` during calculation instead of making a network request.
 
 For a detailed explanation of the tax calculation methodology, including the moving average cost basis formula, currency conversion, and practical examples, see the [Tax Calculation Method](docs/TAX_CALCULATION_METHOD.md) documentation.

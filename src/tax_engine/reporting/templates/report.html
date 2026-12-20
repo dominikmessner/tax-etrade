@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+body { font-family: sans-serif; max-width: 800px; margin: 0 auto; color: #222; }
+table { border-collapse: collapse; width: 100%; margin-bottom: 20px; font-size: 12px; }
+th, td { border: 1px solid #ddd; padding: 5px; text-align: left; }
+th { background-color: #f2f2f2; }
+.ledger { font-size: 10px; }
+.ledger td { padding: 3px; overflow-wrap: anywhere; }
+.gain { color: green; }
+.loss { color: red; }
+code { background-color: #f4f4f4; padding: 2px 4px; }
+thead { display: table-header-group; }
+tr, section { break-inside: avoid; }
+h2, h3 { break-after: avoid; }
+.appendix { break-before: page; }
+.note { background-color: #f9f9f9; border-left: 4px solid #999; padding: 8px 12px; font-size: 12px; }
+.beleg { font-family: monospace; }
+</style>
+</head>
+<body>
+{% if report.notice %}<strong class="loss">{{ report.notice }}</strong>{% endif %}
+<h1>Austrian Tax Report{% if year %} {{ year }}{% endif %}</h1>
+{% if year %}
+<p><strong>Steuerbericht Kapitalvermögen {{ year }}</strong> &mdash; realized gains and losses from RSU, ESPP and stock option shares.</p>
+{% endif %}
+<p>Generated on: {{ generated }}</p>
+{% if year %}
+<h2>Scope of this report</h2>
+<div class="note">
+  <p>This report covers <strong>tax year {{ year }} only</strong> (01.01.{{ year }} &ndash; 31.12.{{ year }}).</p>
+  <p>The calculation uses all transactions through 31.12.{{ year }} to establish the moving average cost.
+  Only sales in {{ year }} count toward this year's gains and losses.</p>
+</div>
+{% endif %}
+<h2>Methodology</h2>
+<p>This report uses the <strong>Moving Average Cost Basis</strong> (Gleitender Durchschnittspreis) method.</p>
+<ul>
+  <li><strong>Acquisitions (VEST/BUY/EXERCISE)</strong>: Recalculate the moving average cost.<br>
+    <code>New Avg = (Old Shares * Old Avg + New Cost) / (Old Shares + New Shares)</code></li>
+  <li><strong>Sales (SELL)</strong>: Keep the average cost per share until the position closes.<br>
+    <code>Realized Gain/Loss = (Sell Price - Avg Cost) * Shares Sold</code></li>
+  <li><strong>Currency</strong>: Multiply each USD price by the transaction's USD to EUR rate.</li>
+</ul>
+{% if year %}
+<h2>Opening Position on 01.01.{{ year }}</h2>
+<table>
+  <tr><th>Item</th><th>Value</th></tr>
+  <tr><td>Shares held (Stückzahl)</td><td>{{ opening.total_shares|shares }}</td></tr>
+  <tr><td>Moving average cost per share (Gleitender Durchschnittspreis)</td><td>€{{ opening.avg_cost_eur|price }}</td></tr>
+  <tr><td>Total cost basis (Anschaffungskosten gesamt)</td><td>€{{ opening.total_portfolio_cost_eur|money }}</td></tr>
+</table>
+{% endif %}
+<h2>Yearly Tax Summary</h2>
+<table>
+  <thead><tr><th>Year</th><th>Total Gains</th><th>Total Losses</th><th>Net Gain/Loss</th><th>Taxable Amount</th><th>KESt Due ({{ rate }})</th></tr></thead>
+  {% for s in report.summaries %}
+  <tr>
+    <td>{{ s.year }}</td><td>€{{ s.total_gains|money }}</td><td>€{{ s.total_losses|money }}</td>
+    <td class="{{ 'gain' if s.net_gain_loss >= 0 else 'loss' }}"><strong>€{{ s.net_gain_loss|money }}</strong></td>
+    <td>€{{ s.taxable_gain|money }}</td><td><strong>€{{ s.kest_due|money }}</strong></td>
+  </tr>
+  {% endfor %}
+</table>
+<h2>FinanzOnline (E1 / E1kv)</h2>
+<p>Enter these values in FinanzOnline for each tax year:</p>
+<table>
+  <thead><tr><th>Year</th><th>Kennzahl 994 (Gains)</th><th>Kennzahl 892 (Losses)</th></tr></thead>
+  {% for s in report.summaries %}
+  <tr><td>{{ s.year }}</td><td>€{{ s.total_gains|money }}</td><td>€{{ s.total_losses|money }}</td></tr>
+  {% endfor %}
+</table>
+<p>Enter realized losses as a negative number.</p>
+
+{% macro position(label, day, state) %}
+<tr>
+  <td><strong>{{ day }}.{{ year }}</strong></td><td><strong>{{ label }}</strong></td>
+  <td colspan="5"><em>Carried forward</em></td>
+  <td>{{ state.total_shares|shares }}</td><td>€{{ state.avg_cost_eur|price }}</td><td></td>
+  {% if evidence %}<td>{{ 'see appendix' if label == 'OPEN' else '' }}</td>{% endif %}
+</tr>
+{% endmacro %}
+
+{% macro ledger(transactions, primary) %}
+<table class="ledger">
+  <thead><tr>
+    <th>Date</th><th>Type</th><th>Shares</th><th>Price (USD)</th><th>FX Rate</th><th>Price (EUR)</th>
+    {% if primary %}<th>Total Value (EUR)</th>{% endif %}
+    <th>Portfolio Qty</th><th>Avg Cost (EUR)</th>
+    {% if primary %}<th>Realized G/L (EUR)</th>{% endif %}
+    {% if evidence %}<th>Beleg</th>{% endif %}
+  </tr></thead>
+  {% if primary and year %}{{ position("OPEN", "01.01", opening) }}{% endif %}
+  {% for pe in transactions %}
+  {% set e = pe.event %}
+  <tr>
+    <td>{{ e.event_date }}</td><td>{{ e.event_type.value }}</td>
+    <td>{{ '-' if e.event_type == sell else '+' }}{{ e.shares|shares }}</td>
+    <td>${{ e.price_usd|money }}</td><td>{{ e.resolved_fx_rate|price }}</td><td>€{{ e.price_eur|price }}</td>
+    {% if primary %}<td>€{{ e.total_value_eur|money }}</td>{% endif %}
+    <td>{{ pe.total_shares_after|shares }}</td><td>€{{ pe.avg_cost_eur_after|price }}</td>
+    {% if primary %}<td>{% if e.event_type == sell %}<strong>€{{ pe.realized_gain_loss|money }}</strong>{% endif %}</td>{% endif %}
+    {% if evidence %}<td class="beleg">{{ evidence.citation_for(pe) }}</td>{% endif %}
+  </tr>
+  {% endfor %}
+  {% if primary and year %}{{ position("CLOSE", "31.12", closing) }}{% endif %}
+</table>
+{% endmacro %}
+
+<h2>Detailed Transaction Ledger{% if year %} {{ year }}{% endif %}</h2>
+{{ ledger(report.transactions, true) }}
+<h2>Calculation Details for Sales</h2>
+{% for pe in report.transactions if pe.event.event_type == sell %}
+{% set e = pe.event %}
+<section>
+  <h3>{{ loop.index }}. Sale on {{ e.event_date }}</h3>
+  <ul>
+    <li><strong>Sold</strong>: {{ e.shares|shares }} shares @ €{{ e.price_eur|price }} (${{ e.price_usd }} × {{ e.resolved_fx_rate }})</li>
+    <li><strong>Average Cost Basis</strong>: €{{ pe.avg_cost_eur_before|price }}</li>
+    <li><strong>Calculation</strong>: <code>({{ e.price_eur|price }} - {{ pe.avg_cost_eur_before|price }}) * {{ e.shares|shares }} = {{ pe.realized_gain_loss|price }}</code></li>
+    <li><strong>Realized Gain/Loss</strong>: <strong>€{{ pe.realized_gain_loss|money }}</strong></li>
+    {% if evidence %}<li><strong>Evidence</strong>: {{ evidence.citation_for(pe) }} &mdash; {{ e.source_citation or 'no source document' }}</li>{% endif %}
+  </ul>
+</section>
+{% else %}
+<p><em>No sales transactions found.</em></p>
+{% endfor %}
+{% if evidence %}
+<h2 class="appendix">Appendix A &mdash; Opening Position Derivation</h2>
+{% if report.supporting_transactions %}
+<p>These earlier transactions establish the opening cost of €{{ opening.avg_cost_eur|price }} per share.
+The ledger starts after the last empty position. These transactions do not count toward taxable gains in {{ year }}.</p>
+{{ ledger(report.supporting_transactions, false) }}
+{% else %}
+<p>No shares were held on 01.01.{{ year }}.</p>
+{% endif %}
+<h2 class="appendix">Appendix B &mdash; Document Index (Belegverzeichnis)</h2>
+<table>
+  <thead><tr><th>Beleg-Nr.</th><th>Document</th><th>Type</th><th>Date(s)</th><th>Transactions</th><th>Role</th></tr></thead>
+  {% for doc in evidence.documents %}
+  <tr>
+    <td class="beleg">{{ doc.number }}</td><td>{{ doc.name }}</td><td>{{ doc.kind }}</td>
+    <td>{{ doc.date_range }}</td><td>{{ doc.event_count }}</td>
+    <td>{% if doc.is_primary and not doc.is_supporting %}Primary evidence ({{ year }}){% else %}{{ doc.role_long }}{% endif %}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% if evidence.missing %}<p class="loss">Warning: Missing documents: {{ evidence.missing|join(', ') }}</p>{% endif %}
+{% if evidence.undocumented_events %}<p class="loss">Warning: {{ evidence.undocumented_events }} transaction(s) have no source document.</p>{% endif %}
+{% endif %}
+</body>
+</html>

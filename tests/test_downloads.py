@@ -16,13 +16,15 @@ import pytest
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeout
 
-from tax_engine import download_all, etrade_common, etrade_login
 from tax_engine.etrade_common import DownloadError, SessionError, run_download
 from tax_engine.etrade_download_espp import main as espp_main
 from tax_engine.etrade_download_options import main as options_main
 from tax_engine.etrade_download_orders import main as orders_main
 from tax_engine.etrade_download_orders import merge_with_older_orders, orders_from_api
 from tax_engine.etrade_download_rsu import main as rsu_main
+from tax_engine.integrations.etrade import common as etrade_common
+from tax_engine.integrations.etrade import download_all
+from tax_engine.integrations.etrade import login as etrade_login
 
 
 @pytest.fixture()
@@ -510,10 +512,10 @@ class FakeLoginBrowser:
 class TestLogin:
     @pytest.fixture()
     def session(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-        monkeypatch.setattr("tax_engine.etrade_login.time.sleep", lambda _s: None)
+        monkeypatch.setattr("tax_engine.integrations.etrade.login.time.sleep", lambda _s: None)
         path = tmp_path / "etrade_session.json"
         path.write_text("{}")  # an old, possibly flagged session
-        monkeypatch.setattr("tax_engine.etrade_login.SESSION_FILE", path)
+        monkeypatch.setattr("tax_engine.integrations.etrade.login.SESSION_FILE", path)
         return path
 
     def test_starts_without_the_saved_session(

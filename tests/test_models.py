@@ -5,7 +5,6 @@ Tests the computed properties and validation logic in models.py
 without any external dependencies (ECB API, files, etc).
 """
 
-import warnings
 from datetime import date
 from decimal import Decimal
 from unittest.mock import patch
@@ -14,7 +13,6 @@ import pytest
 
 from tax_engine.models import (
     EventType,
-    LazyFxRateWarning,
     ProcessedEvent,
     StockEvent,
     TaxEngineState,
@@ -85,24 +83,12 @@ class TestStockEvent:
         )
         assert event.resolved_fx_rate == Decimal("0.82")
 
-    def test_resolved_fx_rate_lazy_fetch_warns(self):
-        """Fetching a rate on demand should work but warn about the missing prefetch."""
-        event = StockEvent(
-            event_date=date(2021, 5, 17),
-            event_type=EventType.VEST,
-            shares=Decimal("100"),
-            price_usd=Decimal("50.00"),
-        )
-        with (
-            patch("tax_engine.ecb_rates.ECBRateFetcher.get_rate", return_value=Decimal("0.80")),
-            pytest.warns(LazyFxRateWarning),
-        ):
-            assert event.resolved_fx_rate == Decimal("0.80")
-
-        # Second access is served from the pinned value without warning.
-        with warnings.catch_warnings():
-            warnings.simplefilter("error")
-            assert event.price_eur == Decimal("40.0000")
+    def test_missing_rate_never_fetches_on_access(self):
+        event = StockEvent(date(2021, 5, 17), EventType.VEST, Decimal("100"), Decimal("50"))
+        with patch("tax_engine.ecb_rates.ECBRateFetcher.get_rate") as fetch:
+            with pytest.raises(ValueError, match="Missing FX rate for 2021-05-17"):
+                _ = event.price_eur
+            fetch.assert_not_called()
 
     def test_set_resolved_fx_rate_pins_rate(self):
         """A pinned rate is used without touching the fetcher."""
