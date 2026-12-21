@@ -15,8 +15,10 @@ from tax_engine.cli_main import main as cli_main
 from tax_engine.demo_inputs import create_demo_inputs, demo_rates
 from tax_engine.integrations.ecb_rates import ECBRateFetcher, RateQuotes
 from tax_engine.integrations.etrade.common import SessionError
+from tax_engine.loaders import ESPP_CONFIRMATIONS_DIR
 from tax_engine.models import EventType, StockEvent
 from tax_engine.web import app as web
+from tax_engine.web import exports as web_exports
 from tax_engine.web import imports as web_imports
 from tax_engine.web.preview import MAX_FILE_SIZE, _row_warnings, inspect_inputs
 from tax_engine.workflow import load_inputs
@@ -558,6 +560,81 @@ def test_recalculate_reads_published_rates_and_requires_review(tmp_path: Path, m
         assert not any("exchange rate" in warning for warning in sale["warnings"])
         assert updated["display"]["net"] == "129.20"
         assert "preview" not in act(api, url, "confirm").json()["actions"]
+
+
+@pytest.mark.e2e
+def test_recalculate_stages_original_inputs_without_reusing_prior_export(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = tmp_path / "input"
+    create_demo_inputs(path)
+    confirmation = ESPP_CONFIRMATIONS_DIR / "ESPP_Confirmation_2021-05-28_102.pdf"
+    pdf = (path / confirmation).read_bytes()
+    (path / confirmation).unlink()
+    sale_day = date(2021, 11, 15)
+    rates = demo_rates(list({event.event_date for event in load_inputs(path, 2021)}))
+    published_rate = rates.pop(sale_day)
+    rates[date(2021, 11, 12)] = Decimal("0.80")
+    monkeypatch.setattr(ECBRateFetcher, "_rate_cache", {})
+    monkeypatch.setattr(
+        ECBRateFetcher,
+        "_fetch_rates_for_period",
+        lambda start, end: {day: rate for day, rate in rates.items() if start <= day <= end},
+    )
+    monkeypatch.setattr(web_exports, "login", lambda *_: None)
+
+    def download(_dates, reviewed, *, session_file):
+        destination = reviewed / confirmation
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(pdf)
+
+    monkeypatch.setattr(web_exports, "download_missing", download)
+    with client(tmp_path) as api:
+        authorize(api)
+        run = api.post("/api/runs", json={"source": "existing", "year": 2021}, headers=HEADERS)
+        url = f"/api/runs/{run.json()['id']}"
+        wait_for(api, url, "import")
+        assert act(api, url, "preview").status_code == 200
+        wait_for(api, url, "review")
+        assert act(api, url, "confirm").status_code == 200
+        assert (
+            api.post(
+                url + "/actions",
+                json={"action": "export", "fetch_confirmations": True},
+                headers=HEADERS,
+            ).status_code
+            == 200
+        )
+        exported = wait_for(api, url, "results")["export"]
+        assert exported["complete"]
+        original_zip = next(Path(exported["location"]).rglob("*.zip"))
+        original_bytes = original_zip.read_bytes()
+
+        def purchase_confirmation() -> dict | None:
+            report = api.get(url + "/report").json()
+            return next(row for row in report["transactions"] if row["type"] == "BUY")[
+                "confirmation"
+            ]
+
+        assert purchase_confirmation() == {
+            "file": confirmation.as_posix(),
+            "sheet": None,
+            "rows": [],
+        }
+        rates[sale_day] = published_rate
+        assert api.get("/api/wizard").json()["run"]["export"] == exported
+        assert act(api, url, "preview").json()["status"] == "working"
+        assert wait_for(api, url, "review")["export"]["location"] is None
+        assert purchase_confirmation() is None
+        assert api.get(url + "/artifacts/zip").status_code == 404
+        assert act(api, url, "export").status_code == 409
+        assert act(api, url, "confirm").status_code == 200
+        assert act(api, url, "export").status_code == 200
+        reexported = wait_for(api, url, "results")["export"]
+        assert reexported["complete"]
+        assert reexported["location"] != exported["location"]
+        assert original_zip.read_bytes() == original_bytes
+        assert purchase_confirmation() is None
 
 
 @pytest.mark.e2e
