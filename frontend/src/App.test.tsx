@@ -1,7 +1,13 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, expect, test, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App";
 import type { Report, Run } from "./api";
+
+const scrollTo = vi.fn();
+beforeEach(() => {
+  scrollTo.mockClear();
+  vi.stubGlobal("scrollTo", scrollTo);
+});
 
 afterEach(() => {
   cleanup();
@@ -45,17 +51,28 @@ test("uses the 2021 demo, reviews source references and confirms the exact resul
   render(<App />);
   expect(await screen.findByDisplayValue("2025")).toBeTruthy();
   expect(location.hash).toBe("");
+  scrollTo.mockClear();
   fireEvent.click(screen.getByRole("button", { name: "Try the demo" }));
   expect(await screen.findByText("Synthetic records · not for filing")).toBeTruthy();
+  await waitFor(() => expect(scrollTo).toHaveBeenCalledWith(0, 0));
   expect(fetchMock).toHaveBeenCalledWith("/api/runs", expect.objectContaining({
     body: JSON.stringify({ source: "demo" }),
   }));
+  scrollTo.mockClear();
   fireEvent.click(screen.getByRole("button", { name: "Calculate preview" }));
   expect(await screen.findByText("40.0000")).toBeTruthy();
+  await waitFor(() => expect(scrollTo).toHaveBeenCalledWith(0, 0));
+  expect(screen.queryByText("Security")).toBeNull();
+  expect(screen.getByText(/0 means you held none before this year/)).toBeTruthy();
+  expect(screen.getByText("27.11.2020")).toBeTruthy();
+  expect(screen.getByText("15.11.2021")).toBeTruthy();
   fireEvent.click(screen.getByText("Sales"));
   expect(screen.getByText("orders/orders.xlsx · Orders · rows 3")).toBeTruthy();
+  expect(screen.getByText("15.02.2021")).toBeTruthy();
+  scrollTo.mockClear();
   fireEvent.click(screen.getByRole("button", { name: "Confirm review" }));
   expect(await screen.findByText("129.20 EUR")).toBeTruthy();
+  await waitFor(() => expect(scrollTo).toHaveBeenCalledWith(0, 0));
   expect(screen.getByText("-36.00 EUR")).toBeTruthy();
 });
 

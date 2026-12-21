@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { connect, request } from "./api";
 import type { Action, Reference, Report, Row, Run, Settings, Source } from "./api";
+import { formatDate } from "./dates";
 
 const steps = ["Year", "Import", "Review", "Results"] as const;
 const types = { BUY: "Purchases", VEST: "RSU releases", EXERCISE: "Option exercises", SELL: "Sales" };
@@ -24,7 +25,7 @@ function TransactionGroup({ label, rows }: { label: string; rows: Row[] }) {
     <table aria-label={label}>
       <thead><tr><th>Date</th><th className="num">Shares</th><th className="num">EUR / share</th><th>E-Trade file</th></tr></thead>
       <tbody>{rows.map((row, index) => <tr key={index} className={row.warnings.length ? "warning-row" : undefined}>
-        <td><span>Date</span>{row.date}</td>
+        <td><span>Date</span><time dateTime={row.date}>{formatDate(row.date)}</time></td>
         <td className="num"><span>Shares</span>{row.shares}</td>
         <td className="num"><span>EUR / share</span>{row.price_eur}</td>
         <td><span>E-Trade file</span>{row.source ? referenceText(row.source) : "No file linked"}
@@ -124,8 +125,12 @@ export function App() {
     });
   }
 
-  const activeStep = !run ? 0 : run.status === "results" ? 3 : run.status === "review" ? 2 : 1;
+const activeStep = !run ? 0 : run.status === "results" ? 3 : run.status === "review" ? 2 : 1;
   const provisional = settings && (run?.year ?? Number(year)) === settings.current_year && run?.source !== "demo";
+
+  useEffect(() => {
+    window.scrollTo(0, 0);
+  }, [activeStep]);
 
   return <>
     <header className="site-header">
@@ -201,11 +206,17 @@ export function App() {
           <h1>Review your transactions</h1>
           <p>Check this coverage against your broker records before confirming. A successful calculation does not mean the history is complete.</p>
           <dl className="metrics">
-            <div><dt>Security</dt><dd>{report.symbol ?? "Not recorded"}</dd></div>
-            <div><dt>Opening shares</dt><dd>{report.opening_shares}</dd></div>
+            <div><dt>Opening shares</dt><dd>{report.opening_shares}</dd>
+              <dd><small className="font-normal">Shares held on 01.01.{run.year} from earlier acquisitions. 0 means you held none before this year.</small></dd>
+            </div>
             <div><dt>Opening average cost (EUR)</dt><dd>{report.opening_average_eur}</dd></div>
+            <div><dt>Included transaction dates</dt>
+              <dd><time dateTime={report.date_range[0]}>{formatDate(report.date_range[0])}</time>
+                {report.date_range[0] !== report.date_range[1] && <> – <time dateTime={report.date_range[1]}>{formatDate(report.date_range[1])}</time></>}
+              </dd>
+              {report.excluded > 0 && <dd><small className="font-normal">{report.excluded} later {report.excluded === 1 ? "transaction" : "transactions"} not included.</small></dd>}
+            </div>
           </dl>
-          <p>Included dates: {report.date_range.join(" to ")}. {report.excluded > 0 && `${report.excluded} later transaction(s) excluded.`}</p>
           {[...report.transactions, ...report.earlier].some((row) => row.warnings.length > 0) &&
             <aside><strong>Check the highlighted transactions below</strong></aside>}
           <Transactions title={`Activity in ${run.year}`} rows={report.transactions} />

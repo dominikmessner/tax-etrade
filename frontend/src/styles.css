@@ -57,6 +57,7 @@ dd { @apply text-xl font-bold tabular-nums; }
 table { @apply w-full border-collapse text-left text-sm; }
 :is(th, td) { @apply border-t px-3 py-2 align-top; border-color: #d6e1e0; overflow-wrap: anywhere; }
 .num { @apply text-right tabular-nums; }
+.transaction-section :is(th.num, td time) { white-space: nowrap; }
 td > span { @apply hidden; }
 footer { @apply mt-6 text-xs; color: #465d60; }
 
