@@ -269,6 +269,8 @@ def create_app(
                 current.manifest = await asyncio.to_thread(inspect_inputs, input_dir)
                 current.status = "import"
             else:
+                if stage == "preview_retry" and current.source == "existing":
+                    current.manifest = await asyncio.to_thread(inspect_inputs, input_dir)
                 current.report = await asyncio.to_thread(
                     build_preview,
                     current.year,
@@ -330,7 +332,10 @@ def create_app(
             run = None
             return None
         if data.action in {"preview", "retry"}:
-            start_work(current, current.failed_stage if data.action == "retry" else "preview")
+            stage = "preview" if data.action == "preview" else current.failed_stage
+            if stage == "preview" and data.action == "retry":
+                stage = "preview_retry"
+            start_work(current, stage)
         elif data.action == "confirm":
             current.status = "results"
         elif data.action == "back_to_import":

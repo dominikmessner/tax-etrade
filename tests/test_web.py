@@ -122,6 +122,29 @@ def test_run_defaults_and_authoritative_transitions(tmp_path: Path, monkeypatch)
         assert start(api, "existing")["year"] == date.today().year - 1
 
 
+def test_retry_refreshes_existing_inputs(tmp_path: Path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    def preview(year, demo, root, manifest, *workspace):
+        if Path("orders/orders.xlsx") not in manifest.recognized:
+            raise ValueError("Cannot sell shares without recorded holdings")
+        return SimpleNamespace(as_dict=lambda: {}) if workspace else {}
+
+    monkeypatch.setattr(web, "build_preview", preview)
+    with client(tmp_path) as api:
+        authorize(api)
+        run = start(api, "existing")
+        url = f"/api/runs/{run['id']}"
+        wait_for(api, url, "import")
+        assert act(api, url, "preview").status_code == 200
+        assert wait_for(api, url, "failed")["error"]["code"] == "missing_history"
+        added = tmp_path / "input/orders/orders.xlsx"
+        added.parent.mkdir(parents=True)
+        added.touch()
+        assert act(api, url, "retry").status_code == 200
+        assert wait_for(api, url, "review")["recognized"] == ["orders/orders.xlsx"]
+
+
 def test_preview_rejects_unreadable_options_confirmation(tmp_path: Path) -> None:
     options = tmp_path / "input/options"
     options.mkdir(parents=True)
