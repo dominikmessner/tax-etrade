@@ -12,6 +12,7 @@ from tax_engine.loaders import InputDataError, load_espp_events_from_excel
 from tax_engine.reporting import build_year_report
 from tax_engine.reporting.console import print_ledger
 from tax_engine.reporting.html import render_html
+from tax_engine.workflow import calculate_year, select_year
 
 
 def test_calculator_runs_without_site_packages() -> None:
@@ -50,6 +51,27 @@ def test_rate_resolution_preserves_manual_rates_and_imports() -> None:
     assert result.summaries[0].total_gains == Decimal(10)
     priced[0].shares = Decimal(500)
     assert result.transactions[0].event.shares == Decimal(2)
+
+
+def test_shared_year_cutoff_keeps_opening_history_and_excludes_future_fx() -> None:
+    opening, sale, future = date(2024, 12, 30), date(2025, 1, 2), date(2026, 1, 2)
+    events = [
+        StockEvent(opening, EventType.BUY, Decimal("3.25"), Decimal(10)),
+        StockEvent(sale, EventType.SELL, Decimal("1.50"), Decimal(12)),
+        StockEvent(future, EventType.SELL, Decimal(20), Decimal(15)),
+    ]
+
+    def rates(days: list[date]) -> dict[date, Decimal]:
+        assert days == [opening, sale]
+        return dict.fromkeys(days, Decimal("0.80"))
+
+    selected = select_year(events, 2025)
+    report = build_year_report(calculate_year(selected, 2025, rates), 2025)
+    assert selected.excluded == 1
+    assert report.opening.total_shares == Decimal("3.25")
+    assert report.opening.avg_cost_eur == Decimal("8.0000")
+    assert report.summaries[0].total_gains == Decimal("2.4000")
+    assert [row.event.event_date for row in report.transactions] == [sale]
 
 
 def test_different_workbook_symbols_cannot_share_a_cost_basis(tmp_path: Path) -> None:

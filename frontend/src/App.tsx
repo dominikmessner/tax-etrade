@@ -1,0 +1,225 @@
+import { useEffect, useState } from "react";
+import { connect, request } from "./api";
+import type { Action, Reference, Report, Row, Run, Settings, Source } from "./api";
+
+const steps = ["Year", "Import", "Review", "Results"] as const;
+const types = { BUY: "Purchases", VEST: "RSU releases", EXERCISE: "Option exercises", SELL: "Sales" };
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : "The local wizard could not complete this request.";
+}
+
+function referenceText(ref: Reference): string {
+  return [ref.file, ref.sheet, ref.rows.length ? `rows ${ref.rows.join(", ")}` : ""]
+    .filter(Boolean).join(" · ");
+}
+
+function Transactions({ title, rows }: { title: string; rows: Row[] }) {
+  return <section className="transaction-section">
+    <h3>{title}</h3>
+    {rows.length === 0 && <p>None.</p>}
+    {Object.entries(types).map(([type, label]) => {
+      const group = rows.filter((row) => row.type === type);
+      if (!group.length) return null;
+      return <details key={type}>
+        <summary>{label} <span className="count">{group.length}</span></summary>
+        <table aria-label={label}>
+          <thead><tr><th>Date</th><th className="num">Shares</th><th className="num">EUR / share</th><th>Source</th></tr></thead>
+          <tbody>{group.map((row, index) => <tr key={index}>
+            <td><span>Date</span>{row.date}</td>
+            <td className="num"><span>Shares</span>{row.shares}</td>
+            <td className="num"><span>EUR / share</span>{row.price_eur}</td>
+            <td><span>Source</span>{row.source ? referenceText(row.source) : "No source reference"}
+              {row.confirmation && <small>Confirmation: {referenceText(row.confirmation)}</small>}
+              {row.evidence_missing && <small>Evidence unavailable</small>}
+            </td>
+          </tr>)}</tbody>
+        </table>
+      </details>;
+    })}
+  </section>;
+}
+
+export function App() {
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [year, setYear] = useState("");
+  const [run, setRun] = useState<Run | null>(null);
+  const [preview, setPreview] = useState<{ id: string; report: Report } | null>(null);
+  const [problem, setProblem] = useState("");
+  const [pending, setPending] = useState(false);
+  const [closed, setClosed] = useState(false);
+  const inProgress = run?.status === "working" || run?.status === "scanning";
+  const canReview = run?.status === "review" || run?.status === "results";
+  const report = preview?.id === run?.id ? preview?.report : null;
+  const runId = run?.id;
+
+  useEffect(() => {
+    let active = true;
+    connect().then((state) => {
+      if (!active) return;
+      setSettings(state);
+      setRun(state.run);
+      setYear(String(state.run?.year ?? state.default_year));
+    }).catch((err: unknown) => { if (active) setProblem(errorMessage(err)); });
+    return () => { active = false; };
+  }, []);
+
+  useEffect(() => {
+    if (!runId || !inProgress) return;
+    const events = new EventSource(`/api/runs/${runId}/events`);
+    events.onmessage = (event) => setRun(JSON.parse(event.data) as Run);
+    events.onerror = () => {
+      request<Run>(`/runs/${runId}`).then(setRun).catch((err: unknown) => {
+        events.close();
+        setProblem(errorMessage(err));
+      });
+    };
+    return () => events.close();
+  }, [runId, inProgress]);
+
+  useEffect(() => {
+    if (!runId || !canReview) return;
+    let active = true;
+    request<Report>(`/runs/${runId}/report`).then((data) => {
+      if (active) setPreview({ id: runId, report: data });
+    }).catch((err: unknown) => { if (active) setProblem(errorMessage(err)); });
+    return () => { active = false; };
+  }, [runId, canReview]);
+
+  async function perform(operation: () => Promise<void>) {
+    if (pending) return;
+    setPending(true);
+    setProblem("");
+    try {
+      await operation();
+    } catch (err) {
+      setProblem(errorMessage(err));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  function start(source: Source) {
+    void perform(async () => {
+      setRun(await request<Run>("/runs", source === "demo" ? { source } : { source, year: Number(year) }));
+    });
+  }
+
+  function action(next: Action) {
+    if (!run) return;
+    if (next === "discard" && !window.confirm("Discard this wizard run? Original files are kept, but you will need to import again.")) return;
+    void perform(async () => {
+      setRun(await request<Run | null>(`/runs/${run.id}/actions`, { action: next }));
+      if (next === "discard") setPreview(null);
+    });
+  }
+
+  const activeStep = !run ? 0 : run.status === "results" ? 3 : run.status === "review" ? 2 : 1;
+
+  return <>
+    <header className="site-header">
+      <div className="brand"><span className="mark" aria-hidden="true">AT</span>
+        <div><strong>Tax filing wizard</strong><small>E-Trade · Austria</small></div>
+      </div>
+      <div className="header-actions">
+        {!closed && run && <span className="year-tag">Tax year {run.year}</span>}
+        {!closed && settings && <button className="text-button" disabled={pending || inProgress}
+          onClick={() => void perform(async () => { await request("/quit", {}); setClosed(true); })}>Quit</button>}
+      </div>
+    </header>
+    <main className="workspace">
+      {closed ? <section className="panel"><h1>Wizard closed</h1><p>You can close this browser tab.</p></section> : <>
+        <nav aria-label="Wizard steps"><ol className="steps">
+          {steps.map((step, index) => <li key={step} aria-current={index === activeStep ? "step" : undefined}>
+            <span aria-hidden="true">{index + 1}</span>{step}
+          </li>)}
+        </ol></nav>
+        {run?.source === "demo" && <p className="demo"><strong>DEMO</strong> Synthetic records · not for filing</p>}
+        {problem && <p className="message" role="alert">{problem}</p>}
+        {!settings && !problem && <p role="status">Connecting to the local wizard…</p>}
+        {settings && !run && <section className="panel">
+          <p className="eyebrow">01 / Tax year</p>
+          <h1>Choose a tax year</h1>
+          <p>Review the gains and losses for one Austrian tax year and one security. The wizard does not file a return.</p>
+          <form onSubmit={(event) => { event.preventDefault(); start("existing"); }}>
+            <label htmlFor="tax-year">Tax year</label>
+            <input type="number" id="tax-year" min="1" max={settings.default_year} required value={year}
+              onChange={(event) => setYear(event.target.value)} />
+            <div className="actions">
+              <button className="primary" type="submit" disabled={pending}>Use existing files</button>
+              <button type="button" onClick={() => start("demo")} disabled={pending}>Try the demo</button>
+            </div>
+          </form>
+          <aside><strong>Runs on this computer</strong>
+            <p>Existing files stay on disk. Previewing real records may request exchange rates from the ECB, but does not contact E-Trade. The {settings.demo_year} demo uses fixed rates and separate temporary synthetic files, not your own records or saved session.</p>
+          </aside>
+        </section>}
+        {run && activeStep === 1 && <section className="panel">
+          <p className="eyebrow">02 / Import</p>
+          <h1>{run.source === "demo" ? "Import demo records" : "Review the files to import"}</h1>
+          <div aria-live="polite">
+            {run.status === "scanning" && <p>Looking for supported exports under the input directory…</p>}
+            {run.status === "working" && <p>{run.source === "demo" ? "Creating synthetic broker files and calculating the preview…" : "Loading your files, resolving exchange rates and calculating the preview…"}</p>}
+          </div>
+          {run.error && <p role="alert" className="message">{run.error.message}</p>}
+          {run.status === "import" && (run.source === "demo"
+            ? <p>Use synthetic Benefit History, sell orders and option confirmations. No network access is needed after setup.</p>
+            : <>
+              <p>Use the workbooks and PDFs already stored in the input directory. No other imports are merged in.</p>
+              <h2>Recognized files</h2>
+              {!run.recognized.length && <p>No supported files were found. Add broker exports and start again, or try the demo.</p>}
+              {!!run.recognized.length && <ul className="files">{run.recognized.map((file) => <li key={file}>{file}</li>)}</ul>}
+              {!!run.ignored.length && <details><summary>Ignored items <span className="count">{run.ignored.length}</span></summary>
+                <ul className="files">{run.ignored.map(({ file, reason }) => <li key={file}>{file}<small>{reason}</small></li>)}</ul>
+              </details>}
+            </>)}
+          <div className="actions">
+            {run.actions.includes("preview") && <button className="primary" disabled={pending || (run.source === "existing" && !run.recognized.length)}
+              onClick={() => action("preview")}>Calculate preview</button>}
+            {run.actions.includes("review") && <button className="primary" disabled={pending} onClick={() => action("review")}>Return to review</button>}
+            {run.status === "failed" && <button className="primary" disabled={pending} onClick={() => action("retry")}>Retry</button>}
+            {!inProgress && <button disabled={pending} onClick={() => action("discard")}>Back to tax year</button>}
+          </div>
+        </section>}
+        {run && canReview && !report && <p role="status">Loading the reviewed transactions…</p>}
+        {run && report && activeStep === 2 && <section className="panel panel-wide">
+          <p className="eyebrow">03 / Review</p>
+          <h1>Review your transactions</h1>
+          <p>Check this coverage against your broker records before confirming. A successful calculation does not mean the history is complete.</p>
+          <dl className="metrics">
+            <div><dt>Security</dt><dd>{report.symbol ?? "Not recorded"}</dd></div>
+            <div><dt>Opening shares</dt><dd>{report.opening_shares}</dd></div>
+            <div><dt>Opening average cost (EUR)</dt><dd>{report.opening_average_eur}</dd></div>
+          </dl>
+          <p>Included dates: {report.date_range.join(" to ")}. {report.excluded > 0 && `${report.excluded} later transaction(s) excluded.`}</p>
+          {!!report.warnings.length && <aside aria-label="Evidence warnings">
+            <strong>Items to check</strong><ul>{report.warnings.map((warning) => <li key={warning.code}>{warning.message}</li>)}</ul>
+          </aside>}
+          <Transactions title={`Activity in ${run.year}`} rows={report.transactions} />
+          <p>Earlier acquisitions can affect the cost of shares sold this year but are not taxed again.</p>
+          <Transactions title="Earlier events behind the opening position" rows={report.earlier} />
+          <div className="actions">
+            <button className="primary" disabled={pending} onClick={() => action("confirm")}>Confirm review</button>
+            <button disabled={pending} onClick={() => action("back_to_import")}>Back to import</button>
+          </div>
+        </section>}
+        {run && report && activeStep === 3 && <section className="panel">
+          <p className="eyebrow">04 / Results</p>
+          <h1>Capital gains and losses</h1>
+          <p>Reviewed Austrian EUR calculation for tax year {run.year}. These figures do not represent your final tax liability.</p>
+          <dl className="result-values">
+            <div><dt>Realized gains</dt><dd>{report.display.gains} EUR</dd></div>
+            <div><dt>Realized losses</dt><dd>{report.display.losses} EUR</dd></div>
+            <div><dt>Net capital gains or losses</dt><dd>{report.display.net} EUR</dd></div>
+          </dl>
+          <p>Filing fields and document exports are not yet available in the wizard.</p>
+          <div className="actions">
+            <button className="primary" disabled={pending} onClick={() => action("review")}>Back to review</button>
+            <button disabled={pending} onClick={() => action("discard")}>Start a new run</button>
+          </div>
+        </section>}
+        <footer>Local session · no account or telemetry</footer>
+      </>}
+    </main>
+  </>;
+}

@@ -1,0 +1,66 @@
+@import "tailwindcss";
+
+:root {
+  font-family: system-ui, sans-serif;
+  color: #192a2d;
+  background: #f1f5f5;
+  font-synthesis: none;
+}
+
+.site-header { @apply flex items-center justify-between gap-4 bg-white px-4 py-4 sm:px-10; border-bottom: 1px solid #d6e1e0; }
+.brand, .header-actions { @apply flex items-center gap-3; }
+.brand strong { @apply block; }
+small { @apply block text-sm; color: #465d60; overflow-wrap: anywhere; }
+.mark { @apply grid size-10 place-items-center rounded-lg font-bold text-white; background: #14554e; }
+.year-tag { @apply text-sm font-semibold; }
+.workspace { @apply mx-auto max-w-5xl px-4 py-8 sm:px-9 sm:py-12; }
+.steps { @apply mb-6 grid grid-cols-4 gap-1 sm:gap-3; }
+.steps li { @apply flex flex-col items-start gap-1 border-b-2 pb-3 text-sm font-medium sm:flex-row sm:items-center sm:gap-2; border-color: #ccd9d7; }
+.steps li span { @apply grid size-6 place-items-center rounded-full text-xs; background: #dce8e6; }
+.steps li[aria-current] { @apply font-bold; border-color: #146055; color: #14554e; }
+.steps li[aria-current] span { @apply text-white; background: #14554e; }
+.demo { @apply mb-4 flex flex-wrap items-center gap-2 rounded-lg px-4 py-2 text-sm; background: #fff1cc; color: #5e4609; }
+.demo strong { @apply tracking-wider; }
+.panel { @apply max-w-3xl rounded-2xl bg-white p-5 sm:p-9; border: 1px solid #d6e1e0; box-shadow: 0 10px 30px #1a45450c; }
+.panel-wide { @apply max-w-none; }
+.panel p:not(.eyebrow) { @apply mb-4 max-w-prose leading-relaxed; }
+.eyebrow { @apply mb-2 text-xs font-bold tracking-widest uppercase; color: #365d58; }
+h1 { @apply mb-4 text-3xl leading-tight font-bold tracking-tight sm:text-4xl; }
+h2, h3 { @apply mt-5 mb-2 text-lg font-bold; }
+label { @apply mt-5 mb-1 block text-sm font-semibold; }
+input { @apply w-36 rounded-md border px-3 py-2; border-color: #6b8080; }
+.actions { @apply my-5 flex flex-wrap gap-2; }
+button { @apply cursor-pointer rounded-md border bg-white px-3 py-2 font-semibold; border-color: #6b8080; }
+button:hover { background: #e8f2f0; }
+button:disabled { @apply cursor-not-allowed opacity-60; }
+.primary { @apply text-white; background: #14554e; border-color: #14554e; }
+.primary:hover { background: #0a403a; }
+.text-button { @apply px-2 py-1 text-sm; }
+:is(button, input, summary):focus-visible { outline: 3px solid #166bd1; outline-offset: 3px; }
+aside { @apply mt-4 rounded-lg p-4; background: #edf5f4; border-left: 4px solid #357369; }
+aside p:last-child { @apply mb-0; }
+.message { @apply my-4 rounded-lg px-4 py-3; background: #fbe7e5; color: #7b2620; }
+.files { @apply my-2 list-disc space-y-2 pl-6; overflow-wrap: anywhere; }
+details { @apply my-2 rounded-md border; border-color: #d6e1e0; }
+summary { @apply cursor-pointer rounded-md px-3 py-2 font-semibold; }
+.count { @apply ml-1 rounded-full px-2 py-0.5 text-xs; background: #dce8e6; }
+.transaction-section { @apply mb-5; }
+.metrics { @apply my-4 grid gap-3 sm:grid-cols-3; }
+.metrics div { @apply rounded-lg p-3; background: #edf5f4; }
+dt { @apply text-sm font-medium; }
+dd { @apply text-xl font-bold tabular-nums; }
+.result-values { @apply my-4 max-w-xl divide-y; border-color: #d6e1e0; }
+.result-values div { @apply flex flex-wrap items-baseline justify-between gap-x-3 py-3; }
+table { @apply w-full border-collapse text-left text-sm; }
+:is(th, td) { @apply border-t px-3 py-2 align-top; border-color: #d6e1e0; overflow-wrap: anywhere; }
+.num { @apply text-right tabular-nums; }
+td > span { @apply hidden; }
+footer { @apply mt-6 text-xs; color: #465d60; }
+
+@media (max-width: 39.99rem) {
+  table, tbody { display: block; }
+  thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  tr { display: block; border-top: 1px solid #d6e1e0; padding: .25rem 0; }
+  td, td.num { display: block; border: 0; text-align: left; }
+  td > span { display: block; font-weight: 600; }
+}

@@ -10,7 +10,7 @@ Main entry point for the application.
 import argparse
 from pathlib import Path
 
-from .evidence.confirmations import attach_confirmations, offer_confirmation_download
+from .evidence.confirmations import offer_confirmation_download
 from .integrations.ecb_rates import RateProvider
 from .loaders import (
     DEFAULT_INPUT_DIR,
@@ -19,7 +19,6 @@ from .loaders import (
     ORDERS_FILE,
     RSU_DIR,
     InputDataError,
-    load_all_events,
 )
 from .models import ProcessedEvent
 from .pipeline import (
@@ -30,6 +29,7 @@ from .pipeline import (
     print_evidence_summary,
     run_report,
 )
+from .workflow import load_inputs
 
 
 def main(
@@ -94,7 +94,7 @@ def main(
     print_banner(args.year, extra_lines=(notice,) if notice else ())
 
     try:
-        events = load_all_events(args.input_dir)
+        events = load_inputs(args.input_dir, args.year)
     except InputDataError as e:
         print(f"Error: {e}")
         return EXIT_ERROR
@@ -112,10 +112,6 @@ def main(
             print(f"  {path:<{width}}  ({description})")
         print("\nRun `tax-download` to fetch them, or `tax-demo` to see sample output.")
         return EXIT_ERROR
-
-    if args.year is not None:
-        # Cite a confirmation PDF instead of a workbook row wherever one is on disk.
-        attach_confirmations(events, args.input_dir)
 
     def fetch_evidence(processed: list[ProcessedEvent], year: int) -> None:
         offer_confirmation_download(processed, year, args.input_dir, fetch=args.fetch_confirmations)

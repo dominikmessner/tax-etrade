@@ -1,0 +1,202 @@
+import re
+import time
+from datetime import date
+from pathlib import Path
+from threading import Event
+
+import pytest
+from fastapi.testclient import TestClient
+
+from tax_engine.cli_main import main as cli_main
+from tax_engine.demo_inputs import create_demo_inputs, demo_rates
+from tax_engine.web import app as web
+from tax_engine.web.preview import MAX_FILE_SIZE, inspect_inputs
+
+HOST = "127.0.0.1:5678"
+ORIGIN = f"http://{HOST}"
+HEADERS = {"Origin": ORIGIN}
+TOKEN = "test-only-token"
+
+
+def client(tmp_path: Path) -> TestClient:
+    return TestClient(
+        web.create_app(host=HOST, token=TOKEN, input_dir=tmp_path / "input", frontend=tmp_path),
+        base_url=ORIGIN,
+    )
+
+
+def authorize(api: TestClient) -> None:
+    response = api.post("/api/bootstrap", json={"token": TOKEN}, headers=HEADERS)
+    assert response.status_code == 204
+    assert "HttpOnly" in response.headers["set-cookie"]
+    assert "SameSite=strict" in response.headers["set-cookie"]
+
+
+def start(api: TestClient, source: str) -> dict:
+    response = api.post("/api/runs", json={"source": source}, headers=HEADERS)
+    assert response.status_code == 201
+    return response.json()
+
+
+def act(api: TestClient, url: str, action: str):
+    return api.post(url + "/actions", json={"action": action}, headers=HEADERS)
+
+
+def wait_for(api: TestClient, url: str, status: str) -> dict:
+    for _ in range(1000):
+        state = api.get(url).json()
+        if state["status"] == status:
+            return state
+        if state["status"] == "failed":
+            pytest.fail(str(state["error"]))
+        time.sleep(0.01)
+    pytest.fail(f"Run did not enter {status}: {state}")
+
+
+def test_local_authorization_and_csrf(tmp_path: Path) -> None:
+    with client(tmp_path) as api:
+        assert api.get("/api/wizard").status_code == 401
+        assert api.get("/api/runs/a/report").status_code == 401
+        assert api.get("/api/runs/a/events").status_code == 401
+        assert api.get("/api/runs/a/artifacts/source").status_code == 401
+        assert api.post("/api/runs", json={"source": "demo"}, headers=HEADERS).status_code == 401
+        assert api.post("/api/bootstrap", json={"token": TOKEN}).status_code == 403
+        assert (
+            api.post(
+                "/api/bootstrap",
+                json={"token": TOKEN},
+                headers={
+                    "Origin": "https://unrelated.example",
+                },
+            ).status_code
+            == 403
+        )
+        assert api.get("/api/wizard", headers={"Host": "unrelated.example"}).status_code == 403
+        authorize(api)
+        assert api.post("/api/bootstrap", json={"token": TOKEN}, headers=HEADERS).status_code == 401
+        assert api.post("/api/runs", json={"source": "demo"}).status_code == 403
+        assert api.get("/api/wizard").headers["cache-control"] == "no-store"
+        assert api.get("/input/etrade_session.json").status_code == 404
+        assert api.post("/api/quit", headers=HEADERS).status_code == 204
+        assert api.get("/api/wizard").status_code == 401
+
+
+def test_run_defaults_and_authoritative_transitions(tmp_path: Path, monkeypatch) -> None:
+    ready = Event()
+    finish = Event()
+
+    def slow_preview(*_args) -> dict:
+        ready.set()
+        assert finish.wait(5)
+        return {"gains": "23.45"}
+
+    monkeypatch.setattr(web, "build_preview", slow_preview)
+    with client(tmp_path) as api:
+        authorize(api)
+        defaults = api.get("/api/wizard").json()
+        assert defaults["default_year"] == date.today().year - 1
+        assert defaults["demo_year"] == 2021
+        demo = start(api, "demo")
+        assert demo["year"] == 2021
+        url = f"/api/runs/{demo['id']}"
+        assert api.post("/api/runs", json={"source": "demo"}, headers=HEADERS).status_code == 409
+        assert api.get(url + "/report").status_code == 409
+        assert act(api, url, "confirm").status_code == 409
+        try:
+            assert act(api, url, "preview").json()["status"] == "working"
+            assert ready.wait(5)
+            assert api.get("/api/wizard").json()["run"]["status"] == "working"
+            assert act(api, url, "preview").status_code == 409
+            assert api.post("/api/quit", headers=HEADERS).status_code == 409
+        finally:
+            finish.set()
+        wait_for(api, url, "review")
+        assert act(api, url, "back_to_import").json()["actions"] == ["review", "discard"]
+        assert act(api, url, "preview").status_code == 409
+        assert act(api, url, "review").json()["status"] == "review"
+        assert act(api, url, "confirm").json()["status"] == "results"
+        assert act(api, url, "review").json()["status"] == "review"
+        assert api.get(url + "/report").json()["gains"] == "23.45"
+        assert act(api, url, "discard").json() is None
+        assert api.get(url + "/report").status_code == 404
+        assert start(api, "existing")["year"] == date.today().year - 1
+
+
+def test_manifest_only_includes_supported_files(tmp_path: Path) -> None:
+    root = tmp_path / "input"
+    (root / "orders").mkdir(parents=True)
+    (root / "orders/orders.xlsx").touch()
+    (root / "etrade_session.json").touch()
+    (root / "options").mkdir()
+    (root / "options/linked.pdf").symlink_to(root / "orders/orders.xlsx")
+    big = root / "options/large.pdf"
+    with big.open("wb") as stream:
+        stream.truncate(MAX_FILE_SIZE + 1)
+    result = inspect_inputs(root)
+    assert result.recognized == (Path("orders/orders.xlsx"),)
+    ignored = {path.as_posix(): reason for path, reason in result.ignored}
+    assert "not a supported" in ignored["etrade_session.json"].lower()
+    assert "symbolic links" in ignored["options/linked.pdf"].lower()
+    assert "100 MiB" in ignored["options/large.pdf"]
+
+
+@pytest.mark.e2e
+def test_offline_demo_preview(tmp_path: Path, monkeypatch) -> None:
+    def unexpected(*_args):
+        pytest.fail("Demo read personal inputs or tried to resolve live rates")
+
+    monkeypatch.setattr(web, "inspect_inputs", unexpected)
+    monkeypatch.setattr(
+        "tax_engine.integrations.ecb_rates.ECBRateFetcher.get_rates_bulk", unexpected
+    )
+    with client(tmp_path) as api:
+        authorize(api)
+        demo = start(api, "demo")
+        url = f"/api/runs/{demo['id']}"
+        assert act(api, url, "preview").status_code == 200
+        wait_for(api, url, "review")
+        preview = api.get(url + "/report").json()
+        assert preview["opening_shares"] == "20"
+        assert preview["opening_average_eur"] == "40.0000"
+        assert [preview[key] for key in ("gains", "losses", "net")] == [
+            "165.2000",
+            "-36.0000",
+            "129.2000",
+        ]
+        assert preview["excluded"] == 1
+        assert [row["date"] for row in preview["earlier"]] == ["2020-11-27"]
+        assert preview["transactions"][0]["source"]["rows"] == [3, 4]
+        assert not (tmp_path / "input").exists()
+
+
+@pytest.mark.e2e
+def test_existing_files_preview_matches_cli(tmp_path: Path, monkeypatch, capsys) -> None:
+    path = tmp_path / "input"
+    create_demo_inputs(path)
+    monkeypatch.setattr(
+        "tax_engine.integrations.ecb_rates.ECBRateFetcher.get_rates_bulk", demo_rates
+    )
+    monkeypatch.setattr("tax_engine.pipeline.write_pdf", lambda *_args: True)
+    assert cli_main(["--input-dir", str(path), "--year", "2021", "--no-bundle"]) == 0
+    cli_lines = capsys.readouterr().out.splitlines()
+
+    with client(tmp_path) as api:
+        authorize(api)
+        run = api.post(
+            "/api/runs", json={"source": "existing", "year": 2021}, headers=HEADERS
+        ).json()
+        url = f"/api/runs/{run['id']}"
+        manifest = wait_for(api, url, "import")
+        assert "orders/orders.xlsx" in manifest["recognized"]
+        assert act(api, url, "preview").status_code == 200
+        wait_for(api, url, "review")
+        preview = api.get(url + "/report").json()
+
+    year_summary = next(line for line in cli_lines if line.startswith("2021 "))
+    opening = next(line for line in cli_lines if line.startswith("01.01.2021"))
+    assert [preview["display"][key] for key in ("gains", "losses", "net")] == re.findall(
+        r"€\s*(-?[\d,.]+)", year_summary
+    )[:3]
+    position, _, average = opening.partition("€")
+    assert preview["opening_shares"] == position.split()[-1]
+    assert preview["opening_average_eur"] == average.strip()

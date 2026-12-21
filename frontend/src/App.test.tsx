@@ -1,0 +1,73 @@
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, expect, test, vi } from "vitest";
+import { App } from "./App";
+import type { Report, Run } from "./api";
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  history.replaceState(null, "", "/");
+});
+
+const demo: Run = {
+  id: "demo-run", year: 2021, source: "demo", status: "import", actions: ["preview", "discard"],
+  recognized: [], ignored: [], error: null,
+};
+const report: Report = {
+  symbol: "DEMO", date_range: ["2020-11-27", "2021-11-15"], excluded: 1,
+  opening_shares: "20", opening_average_eur: "40.0000", gains: "165.20", losses: "-36.00",
+  net: "129.20", display: { gains: "165.20", losses: "-36.00", net: "129.20" },
+  earlier: [], transactions: [{
+    date: "2021-02-15", type: "SELL", shares: "4.5", price_eur: "32.0000",
+    source: { file: "orders/orders.xlsx", sheet: "Orders", rows: [3] },
+    confirmation: null, evidence_missing: false,
+  }], warnings: [],
+};
+
+function response(data: object | null, status = 200) {
+  return new Response(data === null ? null : JSON.stringify(data), { status });
+}
+
+test("uses the 2021 demo, reviews source references and confirms the exact result", async () => {
+  history.replaceState(null, "", "/#token=one-time-test");
+  const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.endsWith("/bootstrap")) return response(null, 204);
+    if (path.endsWith("/wizard")) return response({ demo_year: 2021, default_year: 2025, run: null });
+    if (path.endsWith("/runs")) return response(demo);
+    if (path.endsWith("/report")) return response(report);
+    const { action } = JSON.parse(String(init?.body));
+    return action === "preview"
+      ? response({ ...demo, status: "review", actions: ["confirm", "back_to_import", "discard"] })
+      : response({ ...demo, status: "results", actions: ["review", "discard"] });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<App />);
+  expect(await screen.findByDisplayValue("2025")).toBeTruthy();
+  expect(location.hash).toBe("");
+  fireEvent.click(screen.getByRole("button", { name: "Try the demo" }));
+  expect(await screen.findByText("Synthetic records · not for filing")).toBeTruthy();
+  expect(fetchMock).toHaveBeenCalledWith("/api/runs", expect.objectContaining({
+    body: JSON.stringify({ source: "demo" }),
+  }));
+  fireEvent.click(screen.getByRole("button", { name: "Calculate preview" }));
+  expect(await screen.findByText("40.0000")).toBeTruthy();
+  fireEvent.click(screen.getByText("Sales"));
+  expect(screen.getByText("orders/orders.xlsx · Orders · rows 3")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Confirm review" }));
+  expect(await screen.findByText("129.20 EUR")).toBeTruthy();
+  expect(screen.getByText("-36.00 EUR")).toBeTruthy();
+});
+
+test("resumes an existing-file import on refresh without starting another job", async () => {
+  const existing = {
+    ...demo, source: "existing", year: 2025, recognized: ["orders/orders.xlsx"],
+    ignored: [{ file: "notes.txt", reason: "Not a supported broker export." }],
+  };
+  const fetchMock = vi.fn(async () => response({ demo_year: 2021, default_year: 2025, run: existing }));
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  expect(await screen.findByText("orders/orders.xlsx")).toBeTruthy();
+  expect(screen.getByText("Not a supported broker export.")).toBeTruthy();
+  expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/wizard", undefined);
+});
