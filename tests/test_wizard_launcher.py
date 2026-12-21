@@ -1,10 +1,34 @@
 import asyncio
+import runpy
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from uvicorn.server import Server
 
 from tax_engine.web import launcher
+
+
+def test_setup_upgrades_old_pip_before_editable_install_and_skips_on_repeat(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    setup = runpy.run_path(str(root / "setup_launcher.py"))
+    commands = []
+
+    def install(args, *, cwd, check):
+        assert cwd == root
+        assert check
+        commands.append(args[1:])
+
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(subprocess, "run", install)
+    setup["main"]()
+    setup["main"]()
+    assert commands == [
+        ["-m", "pip", "install", "pip>=21.3"],
+        ["-m", "pip", "install", "-e", "."],
+    ]
 
 
 @pytest.mark.parametrize("interactive", [True, False])
