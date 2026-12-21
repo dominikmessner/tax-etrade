@@ -8,9 +8,11 @@ from datetime import date
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock
 
 import pandas as pd
 import pytest
+from playwright.sync_api import Error as PlaywrightError
 
 from tax_engine.confirmations import (
     ConfirmationFacts,
@@ -424,6 +426,35 @@ class TestDownloadMissing:
 
         monkeypatch.setattr("tax_engine.integrations.etrade.common.download_confirmations", fail)
         confirmations.download_missing({EventType.VEST: {date(2025, 5, 15)}}, tmp_path)
+        assert "cites the workbook rows instead" in capsys.readouterr().out
+
+    def test_closed_confirmation_browser_falls_back_without_login(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        day = date(2025, 5, 15)
+        browser = MagicMock()
+        page = browser.__enter__.return_value
+        page.context.request.get.side_effect = PlaywrightError("Target closed")
+        page.is_closed.return_value = True
+        monkeypatch.setattr(common, "stockplan_page", lambda *_args, **_kwargs: browser)
+        monkeypatch.setattr(
+            common,
+            "fetch_history",
+            lambda *_args, **_kwargs: (
+                day,
+                {"encryptedEmployeeId": "test"},
+                {
+                    "confirmation": {
+                        "confirmations": [{"confirmationDate": "05/15/2025", "confirmationId": "1"}]
+                    }
+                },
+            ),
+        )
+        monkeypatch.setattr(etrade_login, "login", lambda _: pytest.fail("Browser was closed"))
+        session = tmp_path / "session.json"
+        session.touch()
+        confirmations.download_missing({EventType.VEST: {day}}, tmp_path, session_file=session)
+        page.context.request.get.assert_called_once()
         assert "cites the workbook rows instead" in capsys.readouterr().out
 
     @pytest.mark.parametrize("retry_expires", [False, True])

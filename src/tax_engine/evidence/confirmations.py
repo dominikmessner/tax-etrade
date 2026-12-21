@@ -222,7 +222,12 @@ def download_missing(
     network error, is reported and the bundle cites the workbook rows instead.
     With an explicit session path, renew an expired session at most once.
     """
-    from ..integrations.etrade.common import DownloadError, SessionError, download_confirmations
+    from ..integrations.etrade.common import (
+        ConfirmationBrowserClosed,
+        DownloadError,
+        SessionError,
+        download_confirmations,
+    )
     from ..integrations.etrade.login import login
 
     reauthenticated = False
@@ -242,6 +247,8 @@ def download_missing(
         try:
             try:
                 download()
+            except ConfirmationBrowserClosed:
+                raise
             except SessionError:
                 if session_file is None or reauthenticated:
                     raise

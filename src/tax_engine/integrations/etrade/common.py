@@ -68,6 +68,10 @@ class SessionError(DownloadError):
     """The saved E-Trade session is missing, invalid or expired."""
 
 
+class ConfirmationBrowserClosed(SessionError):
+    """The confirmation browser was closed during a download."""
+
+
 class DownloadCancelled(Exception):
     pass
 
@@ -504,7 +508,9 @@ def download_confirmations(
                 _fetch_pdf(page, pdf_url(benefit_type, employee_id, doc_id), output_dir / name)
             except PlaywrightError as e:
                 if page.is_closed():
-                    raise SessionError("Browser closed; stopping confirmation downloads.") from e
+                    raise ConfirmationBrowserClosed(
+                        "Browser closed; stopping confirmation downloads."
+                    ) from e
                 failures += 1
                 print(f"  ERROR: {name} failed after {PDF_ATTEMPTS} download attempts.")
                 i += 1
