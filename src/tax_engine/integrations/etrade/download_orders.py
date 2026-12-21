@@ -172,7 +172,9 @@ def _ready(page: Page) -> Locator:
     return page.locator(YEAR_FILTER_SELECTOR)
 
 
-def download_orders(target: Path = OUTPUT_FILE, *, session_file: Path | None = None) -> int:
+def download_orders(
+    target: Path = OUTPUT_FILE, *, session_file: Path | None = None, allow_empty: bool = False
+) -> int:
     with stockplan_page(
         "orders",
         ready=_ready,
@@ -183,7 +185,8 @@ def download_orders(target: Path = OUTPUT_FILE, *, session_file: Path | None = N
         )
 
     listing = data.get("pse") or {}
-    records = listing.get("list") or []
+    raw_records = listing.get("list")
+    records = raw_records or []
     expected = listing.get("count")
     if expected is not None and str(expected).isdigit() and int(expected) != len(records):
         raise DownloadError(
@@ -194,6 +197,12 @@ def download_orders(target: Path = OUTPUT_FILE, *, session_file: Path | None = N
 
     rows = orders_from_api(records)
     if not rows:
+        if (
+            allow_empty
+            and not listing.get("hasError")
+            and (isinstance(raw_records, list) or (raw_records is None and str(expected) == "0"))
+        ):
+            return 0
         raise DownloadError(
             f"E-Trade returned no executed orders since {start:%m/%d/%Y}; "
             f"{target} was left unchanged."

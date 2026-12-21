@@ -112,7 +112,7 @@ def download_step(step: str, inbox: Path, session: Path, progress: Progress) -> 
         download_benefit_history(inbox / ESPP_FILE, session_file=session)
         return 1
     if step == "orders":
-        return download_orders(inbox / ORDERS_FILE, session_file=session)
+        return download_orders(inbox / ORDERS_FILE, session_file=session, allow_empty=True)
     if step == "rsu" and not needs_rsu_fallback(inbox):
         return None
     options = step == "options"

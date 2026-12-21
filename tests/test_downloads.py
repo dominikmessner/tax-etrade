@@ -24,7 +24,9 @@ from tax_engine.etrade_download_orders import merge_with_older_orders, orders_fr
 from tax_engine.etrade_download_rsu import main as rsu_main
 from tax_engine.integrations.etrade import common as etrade_common
 from tax_engine.integrations.etrade import download_all
+from tax_engine.integrations.etrade import download_orders as etrade_orders
 from tax_engine.integrations.etrade import login as etrade_login
+from tax_engine.web.imports import download_step
 
 
 @pytest.fixture()
@@ -420,6 +422,37 @@ class TestConfirmationFiles:
     )
     def test_parse_api_date(self, raw: object, expected: date | None) -> None:
         assert etrade_common.parse_api_date(raw) == expected
+
+
+@pytest.mark.parametrize("listing", [{"list": [], "count": 0}, {"count": 0}])
+def test_wizard_orders_step_accepts_explicitly_empty_history(tmp_path: Path, listing: dict) -> None:
+    with (
+        patch.object(etrade_orders, "stockplan_page"),
+        patch.object(
+            etrade_orders,
+            "fetch_history",
+            return_value=(
+                date(2025, 1, 1),
+                {},
+                {
+                    "pse": listing,
+                },
+            ),
+        ),
+    ):
+        assert download_step("orders", tmp_path, tmp_path / "session.json", lambda *_: None) == 0
+        with pytest.raises(DownloadError, match="no executed orders"):
+            etrade_orders.download_orders(tmp_path / "orders.xlsx")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_wizard_orders_step_rejects_missing_history(tmp_path: Path) -> None:
+    with (
+        patch.object(etrade_orders, "stockplan_page"),
+        patch.object(etrade_orders, "fetch_history", return_value=(date(2025, 1, 1), {}, {})),
+        pytest.raises(DownloadError, match="no executed orders"),
+    ):
+        download_step("orders", tmp_path, tmp_path / "session.json", lambda *_: None)
 
 
 def _two_confirmations() -> tuple[date, dict[str, str], dict[str, Any]]:
