@@ -16,6 +16,7 @@ from tax_engine.integrations.ecb_rates import ECBRateFetcher, RateQuotes
 from tax_engine.integrations.etrade.common import SessionError
 from tax_engine.models import EventType, StockEvent
 from tax_engine.web import app as web
+from tax_engine.web import imports as web_imports
 from tax_engine.web.preview import MAX_FILE_SIZE, _row_warnings, inspect_inputs
 from tax_engine.workflow import load_inputs
 
@@ -162,6 +163,25 @@ def test_wizard_accepts_current_year_but_not_a_future_year(tmp_path: Path) -> No
         response = api.post("/api/runs", json={"source": "existing", "year": year}, headers=HEADERS)
         assert response.status_code == 201
         assert response.json()["year"] == year
+
+
+def test_manual_upload_rejects_renamed_duplicate_rsu_pdf(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(web_imports, "classify_pdf", lambda _, name: Path("rsu") / name)
+    with client(tmp_path) as api:
+        authorize(api)
+        run = start(api, "manual")
+        url = f"/api/runs/{run['id']}/files"
+        for name in ("first.pdf", "copy.pdf", "different.pdf"):
+            uploaded = api.post(
+                url,
+                content=b"different bytes" if name == "different.pdf" else b"same PDF bytes",
+                headers={**HEADERS, "X-Tax-Filename": name},
+            )
+            assert uploaded.status_code == 200
+        assert uploaded.json()["recognized"] == ["rsu/first.pdf", "rsu/different.pdf"]
+        assert uploaded.json()["ignored"] == [
+            {"file": "copy.pdf", "reason": "An identical RSU confirmation is already staged."}
+        ]
 
 
 def test_retry_refreshes_existing_inputs(tmp_path: Path, monkeypatch) -> None:

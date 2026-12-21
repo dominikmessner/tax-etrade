@@ -1,5 +1,6 @@
 import re
 from collections.abc import Callable
+from filecmp import cmp
 from pathlib import Path, PureWindowsPath
 from shutil import move
 
@@ -94,6 +95,10 @@ def stage_file(upload: Path, inbox: Path, name: str) -> tuple[Path | None, str]:
     target = inbox / destination
     if target.exists():
         return None, "An export for this destination is already staged."
+    if destination.parent == RSU_DIR and any(
+        cmp(upload, staged, shallow=False) for staged in target.parent.glob("*.pdf")
+    ):
+        return None, "An identical RSU confirmation is already staged."
     target.parent.mkdir(parents=True, exist_ok=True)
     move(upload, target)
     return destination, ""
