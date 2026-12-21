@@ -58,33 +58,33 @@ def _parse_usd(value: str) -> Decimal | None:
         return None
 
 
-def parse_options_pdf(
-    pdf_path: Path, *, required_through_year: int | None = None
-) -> OptionsExercise | None:
-    """
-    Parse a single options exercise confirmation PDF.
+@dataclass(frozen=True)
+class _UnreadableExercise:
+    date: date | None
+    order_number: str
 
-    Returns None if parsing fails, unless the date is unknown or falls on or
-    before the year for which readable confirmations are required.
-    """
 
-    def unreadable(reason: str, exercise_date: date | None = None) -> None:
+def parse_options_pdf(pdf_path: Path) -> OptionsExercise | None:
+    """Parse a single options exercise confirmation, or return None if unreadable."""
+    result = _parse_options_pdf(pdf_path)
+    return result if isinstance(result, OptionsExercise) else None
+
+
+def _parse_options_pdf(pdf_path: Path) -> OptionsExercise | _UnreadableExercise:
+    def unreadable(
+        reason: str, exercise_date: date | None = None, order_number: str = ""
+    ) -> _UnreadableExercise:
         print(f"Warning: {reason}")
-        if required_through_year is not None and (
-            exercise_date is None or exercise_date.year <= required_through_year
-        ):
-            raise InputDataError(f"Unreadable options confirmation: {pdf_path.name}")
+        return _UnreadableExercise(exercise_date, order_number)
 
     try:
         pdf_context = pdfplumber.open(pdf_path)
     except Exception as e:
-        unreadable(f"Could not open {pdf_path.name}: {e}")
-        return None
+        return unreadable(f"Could not open {pdf_path.name}: {e}")
 
     with pdf_context as pdf:
         if not pdf.pages:
-            unreadable(f"No pages in {pdf_path.name}")
-            return None
+            return unreadable(f"No pages in {pdf_path.name}")
 
         page = pdf.pages[0]
         full_text = page.extract_text() or ""
@@ -92,8 +92,7 @@ def parse_options_pdf(
         # Extract exercise date from text (format: MM/DD/YYYY after "Exercise Date:")
         date_match = re.search(r"Exercise Date:\s*(\d{2}/\d{2}/\d{4})", full_text)
         if not date_match:
-            unreadable(f"Could not find exercise date in {pdf_path.name}")
-            return None
+            return unreadable(f"Could not find exercise date in {pdf_path.name}")
         exercise_date = datetime.strptime(date_match.group(1), "%m/%d/%Y").date()
 
         # Extract exercise type
@@ -117,11 +116,11 @@ def parse_options_pdf(
         fmv_str = table_data.get("Exercise Market Value", "")
         fmv_usd = _parse_usd(fmv_str)
         if fmv_usd is None:
-            unreadable(
+            return unreadable(
                 f"Could not parse Exercise Market Value '{fmv_str}' in {pdf_path.name}",
                 exercise_date,
+                order_number,
             )
-            return None
 
         grant_price_str = table_data.get("Grant Price", "")
         grant_price_usd = _parse_usd(grant_price_str) or Decimal("0")
@@ -130,11 +129,11 @@ def parse_options_pdf(
         try:
             shares_exercised = Decimal(shares_str)
         except InvalidOperation:
-            unreadable(
+            return unreadable(
                 f"Could not parse Shares Exercised '{shares_str}' in {pdf_path.name}",
                 exercise_date,
+                order_number,
             )
-            return None
 
         # Same-day sale fields
         sale_price_usd: Decimal | None = None
@@ -182,9 +181,10 @@ def load_options_events(
 
     seen: dict[str, OptionsExercise] = {}
     by_details: dict[tuple[object, ...], OptionsExercise] = {}
+    unreadable_orders: dict[str, Path] = {}
     for pdf_path in pdf_files:
-        result = parse_options_pdf(pdf_path, required_through_year=required_through_year)
-        if result:
+        result = _parse_options_pdf(pdf_path)
+        if isinstance(result, OptionsExercise):
             # Without an order number, only identical files prove a duplicate.
             key = result.order_number or "pdf:" + hashlib.sha256(pdf_path.read_bytes()).hexdigest()
             details = result.details
@@ -215,6 +215,20 @@ def load_options_events(
                 f"Strike ${result.grant_price_usd}"
             )
         else:
+            if required_through_year is not None:
+                if result.date is None or result.date.year <= required_through_year:
+                    raise InputDataError(f"Unreadable options confirmation: {pdf_path.name}")
+                if result.order_number:
+                    unreadable_orders.setdefault(result.order_number, pdf_path)
             print(f"  Warning: Failed to parse {pdf_path.name}")
+
+    if required_through_year is not None:
+        for order, pdf_path in unreadable_orders.items():
+            previous = seen.get(order)
+            if previous is not None and previous.exercise_date.year <= required_through_year:
+                raise InputDataError(
+                    f"Unreadable options confirmation: {pdf_path.name} shows order {order}, "
+                    f"also listed in {previous.source_file}"
+                )
 
     return sorted(seen.values(), key=lambda e: e.exercise_date)

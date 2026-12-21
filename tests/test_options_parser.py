@@ -306,6 +306,28 @@ class TestLoadOptionsEvents:
             with pytest.raises(InputDataError, match=r"Unreadable options confirmation: 2023\.pdf"):
                 load_inputs(tmp_path, 2023, require_readable_options=True)
 
+    @pytest.mark.parametrize("corrected_first", [False, True])
+    def test_unreadable_later_copy_blocks_an_in_year_order(self, tmp_path, corrected_first):
+        options = tmp_path / "options"
+        options.mkdir()
+        original, corrected = ("b.pdf", "a.pdf") if corrected_first else ("a.pdf", "b.pdf")
+        (options / original).touch()
+        (options / corrected).touch()
+
+        def open_confirmation(path):
+            if path.name == original:
+                return _make_mock_pdf(CASH_EXERCISE_TEXT, CASH_EXERCISE_TABLES)
+            return _make_mock_pdf(
+                CASH_EXERCISE_TEXT.replace("03/15/2022", "03/15/2023"),
+                [[["Exercise Market Value", "unreadable"]]],
+            )
+
+        with (
+            patch("pdfplumber.open", side_effect=open_confirmation),
+            pytest.raises(InputDataError, match=rf"{corrected}.*11111111.*{original}"),
+        ):
+            load_inputs(tmp_path, 2022, require_readable_options=True)
+
     def test_load_nonexistent_directory_returns_empty(self, tmp_path):
         """Non-existent directory returns empty list without error."""
         result = load_options_events(tmp_path / "does_not_exist")
