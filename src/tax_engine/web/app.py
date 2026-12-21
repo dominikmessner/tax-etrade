@@ -19,7 +19,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ..models import InputDataError
 from ..workflow import NoYearData, RateResolutionError
-from .preview import Manifest, build_preview, inspect_inputs
+from .preview import Manifest, build_preview, inspect_inputs, same_figures
 
 SESSION_SECONDS = 60 * 60
 IDLE_SECONDS = 20 * 60
@@ -262,7 +262,7 @@ def create_app(
     @app.get("/api/wizard")
     async def wizard() -> dict[str, object]:
         if run is not None and run.status in {"review", "results"} and run.has_pending_rates():
-            start_work(run, "preview_rates")
+            start_work(run, "reopen_rates" if run.status == "results" else "preview_rates")
         current_year = date.today().year
         return {
             "demo_year": DEMO_YEAR,
@@ -279,14 +279,16 @@ def create_app(
             else:
                 if stage == "preview_retry" and current.source == "existing":
                     current.manifest = await asyncio.to_thread(inspect_inputs, input_dir)
-                current.report = await asyncio.to_thread(
+                updated = await asyncio.to_thread(
                     build_preview,
                     current.year,
                     current.source == "demo",
                     input_dir,
                     current.manifest,
                 )
-                current.status = "review"
+                unchanged = stage == "reopen_rates" and same_figures(current.report, updated)
+                current.report = updated
+                current.status = "results" if unchanged else "review"
         except Exception as exc:
             current.failed_stage = stage
             current.error = failure(exc)

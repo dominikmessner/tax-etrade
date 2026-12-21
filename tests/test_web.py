@@ -273,8 +273,11 @@ def test_offline_demo_preview(tmp_path: Path, monkeypatch) -> None:
         assert not (tmp_path / "input").exists()
 
 
-@pytest.mark.parametrize("reopen", [False, True])
-def test_preview_refreshes_rates_after_ecb_publication(tmp_path: Path, monkeypatch, reopen) -> None:
+@pytest.mark.e2e
+@pytest.mark.parametrize("refresh", ["review", "reopen", "unchanged"])
+def test_preview_refreshes_rates_after_ecb_publication(
+    tmp_path: Path, monkeypatch, refresh
+) -> None:
     path = tmp_path / "input"
     create_demo_inputs(path)
     sale_day = date(2021, 11, 15)
@@ -304,12 +307,17 @@ def test_preview_refreshes_rates_after_ecb_publication(tmp_path: Path, monkeypat
         assert preview["display"]["net"] == "99.20"
         assert act(api, url, "confirm").json()["status"] == "results"
         assert sale_day not in ECBRateFetcher._rate_cache
-        rates[sale_day] = published_rate
+        if refresh != "unchanged":
+            rates[sale_day] = published_rate
 
-        if reopen:
-            assert api.get("/api/wizard").json()["run"]["status"] == "working"
-        else:
+        if refresh == "review":
             assert act(api, url, "review").json()["status"] == "working"
+        else:
+            assert api.get("/api/wizard").json()["run"]["status"] == "working"
+        if refresh == "unchanged":
+            wait_for(api, url, "results")
+            assert api.get(url + "/report").json() == preview
+            return
         wait_for(api, url, "review")
         updated = api.get(url + "/report").json()
         assert updated["fx_pending"] is False

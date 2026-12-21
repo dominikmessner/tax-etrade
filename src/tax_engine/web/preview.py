@@ -38,6 +38,24 @@ class PreviewRates:
         return quotes
 
 
+def same_figures(before: dict[str, object] | None, after: dict[str, object]) -> bool:
+    if before is None:
+        return False
+    totals = ("opening_shares", "opening_average_eur", "gains", "losses", "net")
+    if any(before[key] != after[key] for key in totals):
+        return False
+
+    def figures(report: dict[str, object], group: str) -> list[tuple[object, ...]]:
+        rows = report[group]
+        assert isinstance(rows, list)
+        fields = ("date", "type", "shares", "price_eur", "realized")
+        return [tuple(row.get(field) for field in fields) for row in rows]
+
+    return all(
+        figures(before, group) == figures(after, group) for group in ("earlier", "transactions")
+    )
+
+
 @dataclass(frozen=True)
 class Manifest:
     recognized: tuple[Path, ...]
