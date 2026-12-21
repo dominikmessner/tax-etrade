@@ -14,6 +14,30 @@ function referenceText(ref: Reference): string {
     .filter(Boolean).join(" · ");
 }
 
+function TransactionGroup({ label, rows }: { label: string; rows: Row[] }) {
+  const flagged = rows.filter((row) => row.warnings.length).length;
+  const [open, setOpen] = useState(flagged > 0);
+  return <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>{label} <span className="count">{rows.length}</span>
+      {flagged > 0 && <small className="warning-label">{flagged} to check</small>}
+    </summary>
+    <table aria-label={label}>
+      <thead><tr><th>Date</th><th className="num">Shares</th><th className="num">EUR / share</th><th>E-Trade file</th></tr></thead>
+      <tbody>{rows.map((row, index) => <tr key={index} className={row.warnings.length ? "warning-row" : undefined}>
+        <td><span>Date</span>{row.date}</td>
+        <td className="num"><span>Shares</span>{row.shares}</td>
+        <td className="num"><span>EUR / share</span>{row.price_eur}</td>
+        <td><span>E-Trade file</span>{row.source ? referenceText(row.source) : "No file linked"}
+          {row.confirmation && <small>Confirmation: {referenceText(row.confirmation)}</small>}
+          {row.warnings.map((message) => <small className="row-warning" key={message}>
+            <b>Check:</b> {message}
+          </small>)}
+        </td>
+      </tr>)}</tbody>
+    </table>
+  </details>;
+}
+
 function Transactions({ title, rows }: { title: string; rows: Row[] }) {
   return <section className="transaction-section">
     <h3>{title}</h3>
@@ -21,21 +45,7 @@ function Transactions({ title, rows }: { title: string; rows: Row[] }) {
     {Object.entries(types).map(([type, label]) => {
       const group = rows.filter((row) => row.type === type);
       if (!group.length) return null;
-      return <details key={type}>
-        <summary>{label} <span className="count">{group.length}</span></summary>
-        <table aria-label={label}>
-          <thead><tr><th>Date</th><th className="num">Shares</th><th className="num">EUR / share</th><th>Source</th></tr></thead>
-          <tbody>{group.map((row, index) => <tr key={index}>
-            <td><span>Date</span>{row.date}</td>
-            <td className="num"><span>Shares</span>{row.shares}</td>
-            <td className="num"><span>EUR / share</span>{row.price_eur}</td>
-            <td><span>Source</span>{row.source ? referenceText(row.source) : "No source reference"}
-              {row.confirmation && <small>Confirmation: {referenceText(row.confirmation)}</small>}
-              {row.evidence_missing && <small>Evidence unavailable</small>}
-            </td>
-          </tr>)}</tbody>
-        </table>
-      </details>;
+      return <TransactionGroup key={type} label={label} rows={group} />;
     })}
   </section>;
 }
@@ -192,9 +202,8 @@ export function App() {
             <div><dt>Opening average cost (EUR)</dt><dd>{report.opening_average_eur}</dd></div>
           </dl>
           <p>Included dates: {report.date_range.join(" to ")}. {report.excluded > 0 && `${report.excluded} later transaction(s) excluded.`}</p>
-          {!!report.warnings.length && <aside aria-label="Evidence warnings">
-            <strong>Items to check</strong><ul>{report.warnings.map((warning) => <li key={warning.code}>{warning.message}</li>)}</ul>
-          </aside>}
+          {[...report.transactions, ...report.earlier].some((row) => row.warnings.length > 0) &&
+            <aside><strong>Check the highlighted transactions below</strong></aside>}
           <Transactions title={`Activity in ${run.year}`} rows={report.transactions} />
           <p>Earlier acquisitions can affect the cost of shares sold this year but are not taxed again.</p>
           <Transactions title="Earlier events behind the opening position" rows={report.earlier} />

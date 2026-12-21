@@ -44,6 +44,9 @@ aside p:last-child { @apply mb-0; }
 details { @apply my-2 rounded-md border; border-color: #d6e1e0; }
 summary { @apply cursor-pointer rounded-md px-3 py-2 font-semibold; }
 .count { @apply ml-1 rounded-full px-2 py-0.5 text-xs; background: #dce8e6; }
+.warning-row { background: #fff5df; }
+.warning-label { @apply ml-2 inline text-xs font-bold; color: #754313; }
+.row-warning { @apply mt-1; color: #754313; }
 .transaction-section { @apply mb-5; }
 .metrics { @apply my-4 grid gap-3 sm:grid-cols-3; }
 .metrics div { @apply rounded-lg p-3; background: #edf5f4; }

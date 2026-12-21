@@ -20,8 +20,8 @@ const report: Report = {
   earlier: [], transactions: [{
     date: "2021-02-15", type: "SELL", shares: "4.5", price_eur: "32.0000",
     source: { file: "orders/orders.xlsx", sheet: "Orders", rows: [3] },
-    confirmation: null, evidence_missing: false,
-  }], warnings: [],
+    confirmation: null, warnings: [],
+  }],
 };
 
 function response(data: object | null, status = 200) {
@@ -70,4 +70,19 @@ test("resumes an existing-file import on refresh without starting another job", 
   expect(await screen.findByText("orders/orders.xlsx")).toBeTruthy();
   expect(screen.getByText("Not a supported broker export.")).toBeTruthy();
   expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/wizard", undefined);
+});
+
+test("highlights and opens transactions with a file or stock warning", async () => {
+  const review = { ...demo, status: "review" };
+  const warnings = ["The stock name or ticker is not recorded.", "The E-Trade file orders/orders.xlsx is missing."];
+  const fetchMock = vi.fn(async (path: string) => response(path.endsWith("/wizard")
+    ? { demo_year: 2021, default_year: 2025, run: review }
+    : { ...report, transactions: [{ ...report.transactions[0], warnings }] }));
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  const row = (await screen.findByText(warnings[0])).closest("tr");
+  expect(row?.classList.contains("warning-row")).toBe(true);
+  expect(row?.textContent).toContain(warnings[1]);
+  expect(row?.textContent).toContain("orders/orders.xlsx · Orders · rows 3");
+  expect(row?.closest("details")?.open).toBe(true);
 });

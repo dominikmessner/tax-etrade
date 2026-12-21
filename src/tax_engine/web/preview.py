@@ -7,10 +7,9 @@ from shutil import copyfile
 from tempfile import TemporaryDirectory
 
 from ..demo_inputs import NOTICE, create_demo_inputs, demo_rates
-from ..evidence.confirmations import missing_confirmations
 from ..loaders import ESPP_CONFIRMATIONS_DIR, ESPP_FILE, OPTIONS_DIR, ORDERS_FILE, RSU_DIR
-from ..models import ProcessedEvent, SourceReference
-from ..reporting.year_report import TaxYearReport, build_year_report
+from ..models import ProcessedEvent, SourceReference, StockEvent
+from ..reporting.year_report import build_year_report
 from ..workflow import calculate_year, load_inputs, select_year
 
 MAX_FILE_SIZE = 100 * 1024 * 1024
@@ -82,7 +81,31 @@ def _reference(path: Path, ref: SourceReference | None) -> dict[str, object] | N
     }
 
 
-def _row(path: Path, pe: ProcessedEvent, report: TaxYearReport) -> dict[str, object]:
+def _row_warnings(path: Path, event: StockEvent) -> list[str]:
+    refs = event.evidence
+    warnings = []
+    if not event.symbol:
+        warnings.append(
+            "The stock name or ticker is not recorded. Check that this transaction "
+            "is for the same stock as the others."
+        )
+    if refs is None:
+        document = {
+            "BUY": "Benefit History workbook for this purchase",
+            "VEST": "Benefit History workbook or RSU release PDF for this release",
+            "EXERCISE": "option exercise PDF for this exercise",
+            "SELL": "sell orders workbook or option exercise PDF for this sale",
+        }[event.event_type.value]
+        warnings.append(f"No E-Trade {document} is linked. Check your broker records.")
+    else:
+        for ref in (refs.original, refs.confirmation):
+            if ref is not None and not Path(ref.document).is_file():
+                file = Path(ref.document).relative_to(path).as_posix()
+                warnings.append(f"The E-Trade file {file} is missing. Check your broker records.")
+    return warnings
+
+
+def _row(path: Path, pe: ProcessedEvent) -> dict[str, object]:
     event = pe.event
     refs = event.evidence
     return {
@@ -92,7 +115,7 @@ def _row(path: Path, pe: ProcessedEvent, report: TaxYearReport) -> dict[str, obj
         "price_eur": str(event.price_eur),
         "source": _reference(path, refs.original if refs else None),
         "confirmation": _reference(path, refs.confirmation if refs else None),
-        "evidence_missing": bool(report.evidence and report.evidence.number_for(pe) == ""),
+        "warnings": _row_warnings(path, event),
     }
 
 
@@ -115,25 +138,6 @@ def build_preview(year: int, demo: bool, root: Path, manifest: Manifest) -> dict
         summary = report.summaries[0]
         rows = report.supporting_transactions + report.transactions
         symbol = next((pe.event.symbol for pe in result.transactions if pe.event.symbol), None)
-        gaps = []
-        if any(not pe.event.symbol for pe in rows):
-            gaps.append(
-                {"code": "unverified_symbol", "message": "Check files without a recorded symbol."}
-            )
-        if missing_confirmations(list(result.transactions), year):
-            gaps.append(
-                {
-                    "code": "missing_confirmations",
-                    "message": "Some RSU or ESPP confirmations are missing; keep the workbook references.",
-                }
-            )
-        if report.evidence and (report.evidence.missing or report.evidence.undocumented_events):
-            gaps.append(
-                {
-                    "code": "missing_evidence",
-                    "message": "Some rows have no available source document.",
-                }
-            )
         return {
             "symbol": symbol,
             "date_range": [
@@ -151,7 +155,6 @@ def build_preview(year: int, demo: bool, root: Path, manifest: Manifest) -> dict
                 "losses": f"{summary.total_losses:.2f}",
                 "net": f"{summary.net_gain_loss:.2f}",
             },
-            "earlier": [_row(path, row, report) for row in report.supporting_transactions],
-            "transactions": [_row(path, row, report) for row in report.transactions],
-            "warnings": gaps,
+            "earlier": [_row(path, row) for row in report.supporting_transactions],
+            "transactions": [_row(path, row) for row in report.transactions],
         }

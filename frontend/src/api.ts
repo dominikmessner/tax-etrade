@@ -20,7 +20,7 @@ export type Row = {
   price_eur: string;
   source: Reference | null;
   confirmation: Reference | null;
-  evidence_missing: boolean;
+  warnings: string[];
 };
 export type Report = {
   symbol: string | null;
@@ -34,7 +34,6 @@ export type Report = {
   display: { gains: string; losses: string; net: string };
   earlier: Row[];
   transactions: Row[];
-  warnings: Notice[];
 };
 export type Settings = { demo_year: number; default_year: number; run: Run | null };
 

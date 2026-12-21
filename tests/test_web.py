@@ -1,6 +1,7 @@
 import re
 import time
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from threading import Event
 
@@ -9,8 +10,9 @@ from fastapi.testclient import TestClient
 
 from tax_engine.cli_main import main as cli_main
 from tax_engine.demo_inputs import create_demo_inputs, demo_rates
+from tax_engine.models import EventType, StockEvent
 from tax_engine.web import app as web
-from tax_engine.web.preview import MAX_FILE_SIZE, inspect_inputs
+from tax_engine.web.preview import MAX_FILE_SIZE, _row_warnings, inspect_inputs
 
 HOST = "127.0.0.1:5678"
 ORIGIN = f"http://{HOST}"
@@ -187,6 +189,23 @@ def test_manifest_pdf_matching_agrees_with_loaders(tmp_path: Path) -> None:
     assert set(inspect_inputs(tmp_path).recognized) == {
         path.relative_to(tmp_path) for path in options.glob("*.pdf")
     }
+
+
+def test_transaction_warnings_name_the_missing_etrade_file(tmp_path: Path) -> None:
+    file = tmp_path / "orders" / "orders.xlsx"
+    event = StockEvent(
+        date(2021, 2, 15), EventType.SELL, Decimal(1), Decimal(20), source_document=str(file)
+    )
+    messages = _row_warnings(tmp_path, event)
+    assert "stock name or ticker is not recorded" in messages[0]
+    assert "E-Trade file orders/orders.xlsx is missing" in messages[1]
+    file.parent.mkdir()
+    file.touch()
+    assert _row_warnings(tmp_path, event) == messages[:1]
+    event.symbol = "DEMO"
+    assert _row_warnings(tmp_path, event) == []
+    event.source_document = None
+    assert "No E-Trade sell orders workbook" in _row_warnings(tmp_path, event)[0]
 
 
 def test_manifest_only_includes_supported_files(tmp_path: Path) -> None:
