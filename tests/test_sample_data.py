@@ -4,9 +4,8 @@ Test the tax engine using the sample data example.
 This test verifies that the engine produces correct results with the sample data,
 preserving the original example that was in main.py.
 
-The manual-FX sample carries the ECB rates for each date verbatim, so these
-tests are hermetic (no network) yet exercise exactly the numbers the demo
-produces.
+The original manual-FX example remains a calculation regression test.
+The file-based demo has its own end-to-end test in test_demo_e2e.py.
 """
 
 from datetime import date

@@ -13,12 +13,13 @@ This module assigns a stable document number (Beleg-Nr.) to each document so the
 tax report can cite it and the bundle can ship it under the same number.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
 
-from .models import EventType, ProcessedEvent
+from ..domain.models import EventType, ProcessedEvent
 
 # by_path's default: any sheet of the workbook (None means "no sheet").
 ANY_SHEET = object()
@@ -129,8 +130,11 @@ class EvidenceIndex:
         sheet: object = ANY_SHEET
         path = event_or_path
         if isinstance(event_or_path, ProcessedEvent):
-            path = event_or_path.event.source_document
-            sheet = event_or_path.event.source_sheet
+            sources = event_or_path.event.evidence
+            if not sources:
+                return ""
+            path = sources.preferred.document
+            sheet = sources.preferred.sheet
         if not path:
             return ""
         doc = self.by_path(str(path), sheet)
@@ -138,14 +142,15 @@ class EvidenceIndex:
 
     def citation_for(self, processed: ProcessedEvent) -> str:
         """Full citation for the report, e.g. "B-012" or "B-036, row 7"."""
-        event = processed.event
-        if not event.source_document:
+        sources = processed.event.evidence
+        if not sources:
             return "—"
-        doc = self.by_path(str(event.source_document), event.source_sheet)
+        source = sources.preferred
+        doc = self.by_path(source.document, source.sheet)
         if doc is None:
             return "—"
-        if doc.is_tabular and event.source_reference:
-            return f"{doc.number}, {event.source_reference}"
+        if doc.is_tabular and source.reference:
+            return f"{doc.number}, {source.reference}"
         return doc.number
 
     @property
@@ -168,7 +173,7 @@ class EvidenceIndex:
 
 
 def relevant_events(
-    processed_events: list[ProcessedEvent], year: int
+    processed_events: Sequence[ProcessedEvent], year: int
 ) -> tuple[list[ProcessedEvent], list[ProcessedEvent]]:
     """
     Split the ledger into the events of ``year`` and the earlier events that
@@ -191,7 +196,7 @@ def relevant_events(
 
 
 def build_evidence_index(
-    processed_events: list[ProcessedEvent], year: int, start_number: int = 1
+    processed_events: Sequence[ProcessedEvent], year: int, start_number: int = 1
 ) -> EvidenceIndex:
     """
     Collect and number every document the ``year`` filing relies on.
@@ -201,6 +206,15 @@ def build_evidence_index(
     and orders workbooks) are numbered last because they span many dates.
     """
     supporting_events, year_events = relevant_events(processed_events, year)
+    return index_transactions(supporting_events, year_events, year, start_number)
+
+
+def index_transactions(
+    supporting_events: Sequence[ProcessedEvent],
+    year_events: Sequence[ProcessedEvent],
+    year: int,
+    start_number: int = 1,
+) -> EvidenceIndex:
     index = EvidenceIndex(year=year)
     if supporting_events:
         index.opening_date = supporting_events[0].event.event_date
@@ -213,17 +227,20 @@ def build_evidence_index(
         (pe, True) for pe in year_events
     ]:
         event = processed.event
-        if not event.source_document:
+        sources = event.evidence
+        if not sources:
             index.undocumented_events += 1
             continue
-        path = event.source_document
-        key = (path, event.source_sheet)
+        source = sources.preferred
+        path = source.document
+        key = (path, source.sheet)
         doc = collected.get(key)
         if doc is None:
             doc = EvidenceDocument(
                 number="",
                 path=path,
-                kind=_classify(path, event.source_sheet, event.event_type),
+                kind=_classify(path, source.sheet, event.event_type),
+                sheet=source.sheet,
                 first_date=event.event_date,
                 last_date=event.event_date,
             )
@@ -233,12 +250,9 @@ def build_evidence_index(
         doc.event_count += 1
         doc.is_primary = doc.is_primary or is_primary
         doc.is_supporting = doc.is_supporting or not is_primary
-        if event.source_reference and event.source_reference not in doc.references:
-            doc.references.append(event.source_reference)
-        if event.source_sheet and doc.sheet is None:
-            doc.sheet = event.source_sheet
-        rows = [] if event.source_row is None else [event.source_row]
-        for row in rows + list(event.source_extra_rows):
+        if source.reference and source.reference not in doc.references:
+            doc.references.append(source.reference)
+        for row in source.rows:
             if row not in doc.rows:
                 doc.rows.append(row)
             if is_primary and row not in doc.primary_rows:

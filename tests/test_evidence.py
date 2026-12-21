@@ -8,6 +8,7 @@ Key behaviour under test:
 - Primary / supporting classification, including documents that are both
 """
 
+import csv
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -16,14 +17,14 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 
-from tax_engine.bundle import (
+from tax_engine.evidence import EvidenceDocument, build_evidence_index, relevant_events
+from tax_engine.models import EventType, StockEvent
+from tax_engine.reporting.bundle import (
     _safe_name,
     _workbook_extract_html,
     _write_index_csv,
     build_bundle,
 )
-from tax_engine.evidence import EvidenceDocument, build_evidence_index, relevant_events
-from tax_engine.models import EventType, StockEvent
 from tax_engine.tax_engine import TaxEngine
 
 RSU_2023 = "input/rsu/RSU_Confirmation_2023-06-05_1.pdf"
@@ -337,7 +338,7 @@ class TestBundle:
                     event_type=EventType.SELL,
                     shares=Decimal("40"),
                     price_usd=Decimal("80.00"),
-                    fx_rate=Decimal("0.90"),
+                    fx_rate=Decimal("0.90123456"),
                     source_document=orders_xlsx.as_posix(),
                     source_reference="row 2",
                     source_row=2,
@@ -353,9 +354,9 @@ class TestBundle:
                 pdf.save(f)
 
         with (
-            patch("tax_engine.bundle._PdfRenderer.__enter__", lambda self: self),
-            patch("tax_engine.bundle._PdfRenderer.__exit__", lambda *args: None),
-            patch("tax_engine.bundle._PdfRenderer.render", fake_render),
+            patch("tax_engine.reporting.pdf.PdfRenderer.__enter__", lambda self: self),
+            patch("tax_engine.reporting.pdf.PdfRenderer.__exit__", lambda *args: None),
+            patch("tax_engine.reporting.pdf.PdfRenderer.render", fake_render),
         ):
             result = build_bundle(
                 engine,
@@ -371,5 +372,11 @@ class TestBundle:
         assert result.zip_file is not None and result.zip_file.exists()
         assert (result.directory / "README.txt").exists()
         assert (result.directory / "source_data" / "orders.xlsx").exists()
+        with (result.directory / "source_data" / "transactions.csv").open() as stream:
+            supporting, sale = csv.DictReader(stream)
+        assert supporting["source"] == rsu_pdf.name
+        assert sale["usd_to_eur"] == "0.90123456"
+        assert sale["rows"] == "2"
+        assert sale["citation"] == evidence.citation_for(engine.processed_events[1])
         assert len(result.documents) == 2
         assert result.warnings == []

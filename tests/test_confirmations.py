@@ -12,7 +12,6 @@ from typing import Any
 import pandas as pd
 import pytest
 
-from tax_engine import confirmations
 from tax_engine.confirmations import (
     ConfirmationFacts,
     attach_confirmations,
@@ -20,7 +19,7 @@ from tax_engine.confirmations import (
     offer_confirmation_download,
     parse_espp_text,
 )
-from tax_engine.evidence import build_evidence_index
+from tax_engine.evidence import build_evidence_index, confirmations
 from tax_engine.loaders import (
     ESPP_FILE,
     RSU_DIR,
@@ -313,6 +312,11 @@ class TestAttachConfirmations:
         )
         assert event.source_reference == "Release Confirmation"
         assert (event.source_sheet, event.source_row, event.source_extra_rows) == (None, None, ())
+        assert event.evidence is not None
+        assert event.evidence.original.document == WORKBOOK
+        assert event.evidence.original.sheet == RSU_SHEET
+        assert event.evidence.original.rows == (3, 4)
+        assert event.evidence.preferred.document == event.source_document
 
     def test_pdf_with_another_value_is_not_used(
         self, fake_rsu_pdfs: Path, capsys: pytest.CaptureFixture[str]
@@ -404,7 +408,7 @@ class TestDownloadMissing:
     ) -> None:
         requested: list[set[date]] = []
         monkeypatch.setattr(
-            "tax_engine.etrade_common.download_confirmations",
+            "tax_engine.integrations.etrade.common.download_confirmations",
             lambda **kwargs: requested.append(kwargs["dates"]),
         )
         confirmations.download_missing({EventType.BUY: {date(2025, 6, 30)}}, tmp_path)
@@ -416,6 +420,6 @@ class TestDownloadMissing:
         def fail(**_kwargs: object) -> None:
             raise TimeoutError("Timeout 30000ms exceeded")
 
-        monkeypatch.setattr("tax_engine.etrade_common.download_confirmations", fail)
+        monkeypatch.setattr("tax_engine.integrations.etrade.common.download_confirmations", fail)
         confirmations.download_missing({EventType.VEST: {date(2025, 5, 15)}}, tmp_path)
         assert "cites the workbook rows instead" in capsys.readouterr().out

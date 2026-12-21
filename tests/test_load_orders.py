@@ -21,7 +21,7 @@ import pandas as pd
 import pytest
 
 from tax_engine.loaders import InputDataError, load_orders_from_excel
-from tax_engine.models import EventType
+from tax_engine.models import EventType, StockEvent
 
 
 @pytest.fixture()
@@ -29,12 +29,12 @@ def orders_file(tmp_path: Path) -> Path:
     return tmp_path / "orders.xlsx"
 
 
-def _load(orders_file: Path, rows: list[dict]) -> list:  # type: ignore[type-arg]
+def _load(orders_file: Path, rows: list[dict[str, object]]) -> list[StockEvent]:
     pd.DataFrame(rows).to_excel(orders_file, index=False)
     return load_orders_from_excel(orders_file)
 
 
-def _base_row(**overrides: object) -> dict:  # type: ignore[type-arg]
+def _base_row(**overrides: object) -> dict[str, object]:
     return {
         "Order Date": "12/08/2025",
         "Sold Qty.": "86",

@@ -10,7 +10,8 @@ Main entry point for the application.
 import argparse
 from pathlib import Path
 
-from .confirmations import attach_confirmations, offer_confirmation_download
+from .evidence.confirmations import attach_confirmations, offer_confirmation_download
+from .integrations.ecb_rates import RateProvider
 from .loaders import (
     DEFAULT_INPUT_DIR,
     ESPP_FILE,
@@ -21,7 +22,7 @@ from .loaders import (
     load_all_events,
 )
 from .models import ProcessedEvent
-from .report import (
+from .pipeline import (
     EXIT_ERROR,
     add_year_argument,
     print_banner,
@@ -31,7 +32,9 @@ from .report import (
 )
 
 
-def main() -> int:
+def main(
+    argv: list[str] | None = None, *, rate_provider: RateProvider | None = None, notice: str = ""
+) -> int:
     """Run the tax engine with actual data from the downloaded E-Trade files."""
     parser = argparse.ArgumentParser(description="Austrian Tax Engine for E-Trade RSUs and ESPP")
     add_year_argument(parser, example_year=2025)
@@ -81,14 +84,14 @@ def main() -> int:
         action="store_true",
         help="Do not create a ZIP archive of the bundle folder.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     # A bundle documents one tax year, so it needs --year.
     build_the_bundle = args.bundle if args.bundle is not None else args.year is not None
     if build_the_bundle and args.year is None:
         parser.error("--bundle requires --year (a bundle documents a single tax year)")
 
-    print_banner(args.year)
+    print_banner(args.year, extra_lines=(notice,) if notice else ())
 
     try:
         events = load_all_events(args.input_dir)
@@ -126,6 +129,8 @@ def main() -> int:
         make_zip=not args.no_zip,
         with_evidence=args.year is not None,
         before_bundle=fetch_evidence,
+        rate_provider=rate_provider,
+        notice=notice,
     )
 
 

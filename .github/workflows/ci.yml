@@ -38,5 +38,13 @@ jobs:
       - name: Run type checking
         run: uv run mypy src/
 
-      - name: Run tests
-        run: uv run pytest tests/ -v --tb=short
+      - name: Run unit and integration tests
+        run: uv run pytest tests/ -m "not e2e" -v --tb=short
+
+      - name: Install Chromium for the demo
+        if: matrix.python-version == '3.12'
+        run: uv run playwright install --with-deps chromium
+
+      - name: Run end-to-end filing demo
+        if: matrix.python-version == '3.12'
+        run: uv run pytest -m e2e

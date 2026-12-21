@@ -1,26 +1,42 @@
-"""
-Demo script to run the tax engine with sample data.
-
-Demonstrates the tax engine using the built-in sample events, with FX rates
-fetched from the ECB.
-"""
+"""Exercise the filing CLI with synthetic broker files and fixed exchange rates."""
 
 import argparse
+from pathlib import Path
+from tempfile import mkdtemp
 
-from .report import add_year_argument, print_banner, run_report
-from .sample_data import create_sample_events_with_ecb_rates
+from .cli_main import main as file_report
+from .demo_inputs import NOTICE, create_demo_inputs, demo_rates
 
 
 def main() -> int:
-    """Run the tax engine with sample data using ECB rates."""
-    parser = argparse.ArgumentParser(description="Austrian Tax Engine Demo with Sample Data")
-    add_year_argument(parser, example_year=2021)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--year", type=int, choices=(2020, 2021, 2022), default=2021)
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=Path("output/demo"),
+        help="Parent for a fresh demo run (default: output/demo)",
+    )
     args = parser.parse_args()
 
-    print_banner(args.year, extra_lines=("\n** DEMO MODE: Using sample data **",))
-
-    events = create_sample_events_with_ecb_rates()
-    return run_report(events, year=args.year, pdf_prefix="tax_report_demo")
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    run = Path(mkdtemp(prefix="demo-", dir=args.output_dir))
+    inputs = run / "input"
+    print(f"Generating synthetic broker files in {inputs}")
+    create_demo_inputs(inputs)
+    return file_report(
+        [
+            "--input-dir",
+            str(inputs),
+            "--year",
+            str(args.year),
+            "--output-dir",
+            str(run),
+            "--no-fetch-confirmations",
+        ],
+        rate_provider=demo_rates,
+        notice=NOTICE,
+    )
 
 
 if __name__ == "__main__":
