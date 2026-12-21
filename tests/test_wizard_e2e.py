@@ -15,12 +15,12 @@ import uvicorn
 from playwright.sync_api import expect, sync_playwright
 
 from tax_engine.web.app import create_app
+from tax_engine.web.launcher import FRONTEND
 
 
 @pytest.mark.e2e
 def test_demo_in_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    frontend = Path(__file__).resolve().parents[1] / "frontend" / "dist"
-    if not (frontend / "index.html").is_file():
+    if not (FRONTEND / "index.html").is_file():
         pytest.skip("Build the frontend before running the browser demo")
     screenshots = os.environ.get("TAX_WIZARD_SCREENSHOTS")
     capture_dir = Path(screenshots).expanduser() if screenshots else None
@@ -42,7 +42,7 @@ def test_demo_in_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
             host=host,
             token="browser-demo-test",
             input_dir=tmp_path / "personal",
-            frontend=frontend,
+            frontend=FRONTEND,
             output_dir=tmp_path / "output",
         )
         server = uvicorn.Server(uvicorn.Config(app, access_log=False, ws="none"))

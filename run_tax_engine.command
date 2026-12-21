@@ -31,10 +31,9 @@ fi
 PYTHON_BIN=".venv/bin/python3"
 PLAYWRIGHT_BIN=".venv/bin/playwright"
 
-# 3. Install Dependencies (using venv python directly)
+# 3. Install Dependencies
 echo "Checking/Installing dependencies..."
-"$PYTHON_BIN" -m pip install --upgrade pip setuptools wheel
-"$PYTHON_BIN" -m pip install -e .
+"$PYTHON_BIN" setup_launcher.py
 if [ $? -ne 0 ]; then
     echo "Error installing dependencies."
     read -p "Press Enter to exit..."
@@ -50,7 +49,13 @@ if [ $? -ne 0 ]; then
     exit 1
 fi
 
-# 5. Main Menu Loop
+# 5. Optional wizard
+if [[ "${1:-}" == "--wizard" ]]; then
+    .venv/bin/tax-ui "${@:2}" && exit 0
+    read -p "Wizard did not start. Press Enter to open the CLI menu..."
+fi
+
+# 6. Main Menu Loop
 while true; do
     clear
     echo "=========================================="

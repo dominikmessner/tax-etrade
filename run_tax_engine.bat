@@ -39,13 +39,11 @@ if not exist ".venv" (
 
 REM Define paths
 set PYTHON_BIN=.venv\Scripts\python.exe
-set PIP_BIN=.venv\Scripts\pip.exe
 set PLAYWRIGHT_BIN=.venv\Scripts\playwright.exe
 
 REM 3. Install Dependencies
 echo Checking/Installing dependencies...
-"%PYTHON_BIN%" -m pip install --upgrade pip setuptools wheel
-"%PYTHON_BIN%" -m pip install -e .
+"%PYTHON_BIN%" setup_launcher.py
 if %errorlevel% neq 0 (
     echo Error installing dependencies.
     pause
@@ -59,6 +57,17 @@ if %errorlevel% neq 0 (
     echo Error installing Playwright browsers.
     pause
     exit /b 1
+)
+
+if "%~1"=="--wizard" (
+    if "%~2"=="--no-browser" (
+        .venv\Scripts\tax-ui --no-browser
+    ) else (
+        .venv\Scripts\tax-ui
+    )
+    if not errorlevel 1 exit /b 0
+    echo Wizard did not start. Press any key to open the CLI menu...
+    pause
 )
 
 :menu
