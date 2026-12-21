@@ -23,7 +23,6 @@ from .preview import Manifest, build_preview, inspect_inputs
 
 SESSION_SECONDS = 60 * 60
 IDLE_SECONDS = 20 * 60
-COOKIE = "tax_ui_session"
 DEMO_YEAR = 2021
 Source = Literal["demo", "existing"]
 AVAILABLE = {
@@ -111,10 +110,11 @@ def failure(exc: Exception) -> dict[str, str]:
 
 
 class LocalAccess:
-    def __init__(self, app: ASGIApp, host: str, auth: "LocalSession") -> None:
+    def __init__(self, app: ASGIApp, host: str, auth: "LocalSession", cookie: str) -> None:
         self.app = app
         self.host = host
         self.auth = auth
+        self.cookie = cookie
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -133,7 +133,7 @@ class LocalAccess:
             await response(scope, receive, send)
             return
         if request.url.path.startswith("/api/") and request.url.path != "/api/bootstrap":
-            if not self.auth.authorized(request.cookies.get(COOKIE, "")):
+            if not self.auth.authorized(request.cookies.get(self.cookie, "")):
                 response = JSONResponse(
                     error("unauthorized", "Open the wizard from its launcher."), 401
                 )
@@ -184,6 +184,7 @@ def create_app(
     frontend: Path,
     quit_server: Callable[[], None] = lambda: None,
 ) -> FastAPI:
+    cookie = f"tax_ui_session_{host.rpartition(':')[2]}"
     session = LocalSession(token)
     run: Run | None = None
     job: asyncio.Task[None] | None = None
@@ -216,7 +217,7 @@ def create_app(
                 await job
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.add_middleware(LocalAccess, host=host, auth=session)
+    app.add_middleware(LocalAccess, host=host, auth=session, cookie=cookie)
     if (frontend / "assets").is_dir():
         app.mount("/assets", StaticFiles(directory=frontend / "assets"), name="assets")
 
@@ -246,7 +247,7 @@ def create_app(
         session.expires = session.last_used + SESSION_SECONDS
         response = Response(status_code=204)
         response.set_cookie(
-            COOKIE,
+            cookie,
             session.session,
             httponly=True,
             samesite="strict",
@@ -355,7 +356,7 @@ def create_app(
                 run is current
                 and not quitting
                 and not await request.is_disconnected()
-                and session.authorized(request.cookies.get(COOKIE, ""))
+                and session.authorized(request.cookies.get(cookie, ""))
             ):
                 payload = json.dumps(current.snapshot())
                 if payload != last:
@@ -380,6 +381,6 @@ def create_app(
         if busy():
             raise HTTPException(409, error("run_busy", "Wait for the active work to finish."))
         quit_app()
-        return Response(status_code=204, headers={"Set-Cookie": f"{COOKIE}=; Max-Age=0; Path=/api"})
+        return Response(status_code=204, headers={"Set-Cookie": f"{cookie}=; Max-Age=0; Path=/api"})
 
     return app

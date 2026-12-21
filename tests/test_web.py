@@ -81,6 +81,25 @@ def test_local_authorization_and_csrf(tmp_path: Path) -> None:
         assert api.get("/api/wizard").status_code == 401
 
 
+def test_wizards_on_different_ports_keep_separate_browser_sessions(tmp_path: Path) -> None:
+    other_host = "127.0.0.1:5679"
+    other_origin = f"http://{other_host}"
+    other_app = web.create_app(
+        host=other_host, token=TOKEN, input_dir=tmp_path / "input", frontend=tmp_path
+    )
+    with client(tmp_path) as first, TestClient(other_app, base_url=other_origin) as second:
+        authorize(first)
+        second.cookies.update(first.cookies)
+        assert second.get("/api/wizard").status_code == 401
+        response = second.post(
+            "/api/bootstrap", json={"token": TOKEN}, headers={"Origin": other_origin}
+        )
+        assert response.status_code == 204
+        first.cookies.update(second.cookies)
+        assert first.get("/api/wizard").status_code == 200
+        assert second.get("/api/wizard").status_code == 200
+
+
 def test_run_defaults_and_authoritative_transitions(tmp_path: Path, monkeypatch) -> None:
     ready = Event()
     finish = Event()
