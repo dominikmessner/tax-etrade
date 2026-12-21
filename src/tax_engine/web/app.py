@@ -19,7 +19,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ..models import InputDataError
 from ..workflow import NoYearData, RateResolutionError
-from .preview import Manifest, build_preview, inspect_inputs, same_figures
+from .preview import Manifest, build_preview, inspect_inputs
 
 SESSION_SECONDS = 60 * 60
 IDLE_SECONDS = 20 * 60
@@ -59,12 +59,11 @@ class Run:
     error: dict[str, str] | None = None
     report: dict[str, object] | None = None
 
-    def has_pending_rates(self) -> bool:
-        return self.report is not None and self.report.get("fx_pending") is True
-
     def actions(self) -> tuple[str, ...]:
         if self.status == "import" and self.report is not None:
             return ("review", "discard")
+        if self.status == "results" and self.report and self.report.get("fx_pending"):
+            return ("preview", *AVAILABLE["results"])
         return AVAILABLE[self.status]
 
     def snapshot(self) -> dict[str, object]:
@@ -261,8 +260,6 @@ def create_app(
 
     @app.get("/api/wizard")
     async def wizard() -> dict[str, object]:
-        if run is not None and run.status in {"review", "results"} and run.has_pending_rates():
-            start_work(run, "reopen_rates" if run.status == "results" else "preview_rates")
         current_year = date.today().year
         return {
             "demo_year": DEMO_YEAR,
@@ -279,16 +276,14 @@ def create_app(
             else:
                 if stage == "preview_retry" and current.source == "existing":
                     current.manifest = await asyncio.to_thread(inspect_inputs, input_dir)
-                updated = await asyncio.to_thread(
+                current.report = await asyncio.to_thread(
                     build_preview,
                     current.year,
                     current.source == "demo",
                     input_dir,
                     current.manifest,
                 )
-                unchanged = stage == "reopen_rates" and same_figures(current.report, updated)
-                current.report = updated
-                current.status = "results" if unchanged else "review"
+                current.status = "review"
         except Exception as exc:
             current.failed_stage = stage
             current.error = failure(exc)
@@ -347,15 +342,15 @@ def create_app(
             return None
         if data.action in {"preview", "retry"}:
             stage = "preview" if data.action == "preview" else current.failed_stage
-            if stage == "preview" and data.action == "retry":
+            if stage == "preview" and (data.action == "retry" or current.status == "results"):
                 stage = "preview_retry"
+            if current.status == "results":
+                current.report = None
             start_work(current, stage)
         elif data.action == "confirm":
             current.status = "results"
         elif data.action == "back_to_import":
             current.status = "import"
-        elif current.has_pending_rates():
-            start_work(current, "preview_rates")
         else:
             current.status = "review"
         return current.snapshot()

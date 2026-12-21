@@ -95,7 +95,7 @@ export function App() {
       if (active) setPreview({ id: runId, report: data });
     }).catch((err: unknown) => { if (active) setProblem(errorMessage(err)); });
     return () => { active = false; };
-  }, [runId, canReview]);
+  }, [runId, canReview, run?.status]);
 
   async function perform(operation: () => Promise<void>) {
     if (pending) return;
@@ -121,7 +121,7 @@ export function App() {
     if (next === "discard" && !window.confirm("Discard this wizard run? Original files are kept, but you will need to import again.")) return;
     void perform(async () => {
       setRun(await request<Run | null>(`/runs/${run.id}/actions`, { action: next }));
-      if (next === "discard") setPreview(null);
+      if (next === "discard" || next === "preview") setPreview(null);
     });
   }
 
@@ -153,10 +153,6 @@ const activeStep = !run ? 0 : run.status === "results" ? 3 : run.status === "rev
         {run?.source === "demo" && <p className="demo"><strong>DEMO</strong> Synthetic records · not for filing</p>}
         {provisional && <p className="demo" role="note">
           <strong>Provisional</strong> This tax year is not finished. The result only covers transactions to date.
-        </p>}
-        {canReview && report?.fx_pending && <p className="demo" role="note">
-          <strong>Provisional exchange rates</strong> The latest transactions use the last published ECB rate.
-          Return to Review or reopen this wizard to check for new rates.
         </p>}
         {problem && <p className="message" role="alert">{problem}</p>}
         {!settings && !problem && <p role="status">Connecting to the local wizard…</p>}
@@ -235,6 +231,11 @@ const activeStep = !run ? 0 : run.status === "results" ? 3 : run.status === "rev
           <p className="eyebrow">04 / Results</p>
           <h1>Capital gains and losses</h1>
           <p>Reviewed Austrian EUR calculation for tax year {run.year}. These figures do not represent your final tax liability.</p>
+          {report.fx_pending && <>
+            <p className="demo" role="note">Some amounts are provisional because the exchange rate has not been published yet. Recalculate to check for new rates and review the updated transactions.</p>
+            <Transactions title="Transactions with provisional exchange rates"
+              rows={[...report.earlier, ...report.transactions].filter((row) => row.fx_pending)} />
+          </>}
           <dl className="result-values">
             <div><dt>Realized gains</dt><dd>{report.display.gains} EUR</dd></div>
             <div><dt>Realized losses</dt><dd>{report.display.losses} EUR</dd></div>
@@ -242,6 +243,7 @@ const activeStep = !run ? 0 : run.status === "results" ? 3 : run.status === "rev
           </dl>
           <p>Filing fields and document exports are not yet available in the wizard.</p>
           <div className="actions">
+            {run.actions.includes("preview") && <button disabled={pending} onClick={() => action("preview")}>Recalculate</button>}
             <button className="primary" disabled={pending} onClick={() => action("review")}>Back to review</button>
             <button disabled={pending} onClick={() => action("discard")}>Start a new run</button>
           </div>

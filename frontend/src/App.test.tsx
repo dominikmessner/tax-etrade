@@ -26,7 +26,7 @@ const report: Report = {
   earlier: [], transactions: [{
     date: "2021-02-15", type: "SELL", shares: "4.5", price_eur: "32.0000",
     source: { file: "orders/orders.xlsx", sheet: "Orders", rows: [3] },
-    confirmation: null, warnings: [],
+    confirmation: null, warnings: [], fx_pending: false,
   }],
 };
 
@@ -87,6 +87,28 @@ test("resumes an existing-file import on refresh without starting another job", 
   expect(await screen.findByText("orders/orders.xlsx")).toBeTruthy();
   expect(screen.getByText("Not a supported broker export.")).toBeTruthy();
   expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/wizard", undefined);
+});
+
+test("shows provisional rows in Results and sends Recalculate through preview", async () => {
+  const results = { ...demo, source: "existing", status: "results", actions: ["preview", "review", "discard"] };
+  const warning = "The ECB has not yet published the exchange rate for this date. This amount is provisional.";
+  const provisionalReport = { ...report, fx_pending: true,
+    transactions: [{ ...report.transactions[0], fx_pending: true, warnings: [warning] }] };
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path.endsWith("/wizard")) return response({ demo_year: 2021, default_year: 2025, current_year: 2026, run: results });
+    if (path.endsWith("/report")) return response(provisionalReport);
+    return response({ ...results, status: "review", actions: ["confirm", "back_to_import", "discard"] });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  expect((await screen.findByRole("note")).textContent).toMatch(/some amounts are provisional/i);
+  expect(screen.getByText(warning)).toBeTruthy();
+  expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(["/api/wizard", "/api/runs/demo-run/report"]);
+  fireEvent.click(screen.getByRole("button", { name: "Recalculate" }));
+  expect(await screen.findByRole("button", { name: "Confirm review" })).toBeTruthy();
+  expect(fetchMock).toHaveBeenCalledWith("/api/runs/demo-run/actions", expect.objectContaining({
+    body: JSON.stringify({ action: "preview" }),
+  }));
 });
 
 test("highlights and opens transactions with a file or stock warning", async () => {

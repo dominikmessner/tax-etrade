@@ -21,6 +21,7 @@ export type Row = {
   source: Reference | null;
   confirmation: Reference | null;
   warnings: string[];
+  fx_pending: boolean;
 };
 export type Report = {
   symbol: string | null;

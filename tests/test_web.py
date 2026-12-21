@@ -274,10 +274,7 @@ def test_offline_demo_preview(tmp_path: Path, monkeypatch) -> None:
 
 
 @pytest.mark.e2e
-@pytest.mark.parametrize("refresh", ["review", "reopen", "unchanged"])
-def test_preview_refreshes_rates_after_ecb_publication(
-    tmp_path: Path, monkeypatch, refresh
-) -> None:
+def test_recalculate_reads_published_rates_and_requires_review(tmp_path: Path, monkeypatch) -> None:
     path = tmp_path / "input"
     create_demo_inputs(path)
     sale_day = date(2021, 11, 15)
@@ -300,31 +297,32 @@ def test_preview_refreshes_rates_after_ecb_publication(
         preview = api.get(url + "/report").json()
         assert preview["fx_pending"] is True
         sale = next(row for row in preview["transactions"] if row["date"] == sale_day.isoformat())
+        assert sale["fx_pending"] is True
         assert sale["price_eur"] == "48.0000"
         assert any(
             "exchange rate" in warning and "provisional" in warning for warning in sale["warnings"]
         )
         assert preview["display"]["net"] == "99.20"
-        assert act(api, url, "confirm").json()["status"] == "results"
+        assert (confirmed := act(api, url, "confirm").json())["status"] == "results"
+        assert "preview" in confirmed["actions"]
         assert sale_day not in ECBRateFetcher._rate_cache
-        if refresh != "unchanged":
-            rates[sale_day] = published_rate
+        rates[sale_day] = published_rate
 
-        if refresh == "review":
-            assert act(api, url, "review").json()["status"] == "working"
-        else:
-            assert api.get("/api/wizard").json()["run"]["status"] == "working"
-        if refresh == "unchanged":
-            wait_for(api, url, "results")
-            assert api.get(url + "/report").json() == preview
-            return
+        assert api.get("/api/wizard").json()["run"] == confirmed
+        assert api.get(url + "/report").json() == preview
+        assert act(api, url, "review").json()["status"] == "review"
+        assert api.get(url + "/report").json() == preview
+        assert act(api, url, "confirm").json()["status"] == "results"
+        assert act(api, url, "preview").json()["status"] == "working"
         wait_for(api, url, "review")
         updated = api.get(url + "/report").json()
         assert updated["fx_pending"] is False
         sale = next(row for row in updated["transactions"] if row["date"] == sale_day.isoformat())
+        assert sale["fx_pending"] is False
         assert sale["price_eur"] == "54.0000"
         assert not any("exchange rate" in warning for warning in sale["warnings"])
         assert updated["display"]["net"] == "129.20"
+        assert "preview" not in act(api, url, "confirm").json()["actions"]
 
 
 @pytest.mark.e2e
