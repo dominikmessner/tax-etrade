@@ -5,6 +5,7 @@ from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -28,7 +29,13 @@ TOKEN = "test-only-token"
 
 def client(tmp_path: Path) -> TestClient:
     return TestClient(
-        web.create_app(host=HOST, token=TOKEN, input_dir=tmp_path / "input", frontend=tmp_path),
+        web.create_app(
+            host=HOST,
+            token=TOKEN,
+            input_dir=tmp_path / "input",
+            frontend=tmp_path,
+            output_dir=tmp_path / "output",
+        ),
         base_url=ORIGIN,
     )
 
@@ -112,10 +119,10 @@ def test_run_defaults_and_authoritative_transitions(tmp_path: Path, monkeypatch)
     ready = Event()
     finish = Event()
 
-    def slow_preview(*_args) -> dict:
+    def slow_preview(*_args) -> SimpleNamespace:
         ready.set()
         assert finish.wait(5)
-        return {"gains": "23.45"}
+        return SimpleNamespace(as_dict=lambda: {"gains": "23.45"})
 
     monkeypatch.setattr(web, "build_preview", slow_preview)
     with client(tmp_path) as api:
@@ -185,12 +192,10 @@ def test_manual_upload_rejects_renamed_duplicate_rsu_pdf(tmp_path: Path, monkeyp
 
 
 def test_retry_refreshes_existing_inputs(tmp_path: Path, monkeypatch) -> None:
-    from types import SimpleNamespace
-
-    def preview(year, demo, root, manifest, *workspace):
+    def preview(year, demo, root, manifest, workspace):
         if Path("orders/orders.xlsx") not in manifest.recognized:
             raise ValueError("Cannot sell shares without recorded holdings")
-        return SimpleNamespace(as_dict=lambda: {}) if workspace else {}
+        return SimpleNamespace(as_dict=dict)
 
     monkeypatch.setattr(web, "build_preview", preview)
     with client(tmp_path) as api:
@@ -267,6 +272,54 @@ def test_manifest_only_includes_supported_files(tmp_path: Path) -> None:
     assert "100 MiB" in ignored["options/large.pdf"]
 
 
+def test_partial_exports_keep_registered_files_and_require_explicit_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        web, "build_preview", lambda *_: SimpleNamespace(as_dict=lambda: {"net": "0"})
+    )
+    sessions = []
+
+    def generate(preview, exports, year, session_file):
+        sessions.append(session_file)
+        exports.attempts += 1
+        path = exports.directory / ("report.pdf" if exports.attempts == 1 else "bundle.zip")
+        path.write_text(str(year))
+        exports.artifacts["report" if exports.attempts == 1 else "zip"] = path
+        exports.complete = exports.attempts > 1
+
+    monkeypatch.setattr(web, "prepare_exports", generate)
+    with client(tmp_path) as api:
+        authorize(api)
+        run = start(api, "demo")
+        url = f"/api/runs/{run['id']}"
+        assert act(api, url, "export").status_code == 409
+        assert act(api, url, "preview").status_code == 200
+        wait_for(api, url, "review")
+        assert act(api, url, "confirm").status_code == 200
+        assert (
+            api.post(
+                url + "/actions",
+                json={"action": "export", "fetch_confirmations": True},
+                headers=HEADERS,
+            ).status_code
+            == 200
+        )
+        state = wait_for(api, url, "results")
+        assert state["export"]["failed"]
+        assert state["export"]["artifacts"] == ["report"]
+        assert api.get(url + "/artifacts/report").text == "2021"
+        assert api.get(url + "/artifacts/zip").status_code == 404
+        assert api.get(url + "/artifacts/etrade_session.json").status_code == 404
+        assert act(api, url, "retry_export").status_code == 200
+        final = wait_for(api, url, "results")
+        assert final["export"]["complete"]
+        assert final["export"]["location"] == state["export"]["location"]
+        assert final["export"]["artifacts"] == ["report", "zip"]
+        assert sessions == [None, None]
+        assert act(api, url, "discard").status_code == 200
+        assert api.get(url + "/artifacts/report").status_code == 404
+        assert Path(final["export"]["location"]).is_dir()
+
+
 def test_manual_upload_sniffs_workbook_and_never_reads_existing_input(tmp_path, monkeypatch):
     book = Workbook()
     book.active.append(["Execution Date", "Sold Qty.", "Execution Price"])
@@ -274,12 +327,12 @@ def test_manual_upload_sniffs_workbook_and_never_reads_existing_input(tmp_path, 
     book.save(contents)
     captured = []
 
-    def preview(year, demo, root, manifest):
+    def preview(year, demo, root, manifest, workspace):
         captured.append(root)
         assert root != tmp_path / "input"
         assert tuple(path.as_posix() for path in manifest.recognized) == ("orders/orders.xlsx",)
         assert (root / "orders/orders.xlsx").read_bytes() == contents.getvalue()
-        return {"gains": "0"}
+        return SimpleNamespace(as_dict=lambda: {"gains": "0"})
 
     monkeypatch.setattr(web, "build_preview", preview)
     with client(tmp_path) as api:

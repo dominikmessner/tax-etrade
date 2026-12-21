@@ -211,7 +211,9 @@ def dates_by_type(events: list[StockEvent]) -> dict[EventType, set[date]]:
     return dates
 
 
-def download_missing(missing: dict[EventType, set[date]], input_dir: Path) -> None:
+def download_missing(
+    missing: dict[EventType, set[date]], input_dir: Path, *, session_file: Path | None = None
+) -> None:
     """
     Fetch the confirmations dated on (or shortly after) the missing dates.
 
@@ -230,6 +232,8 @@ def download_missing(missing: dict[EventType, set[date]], input_dir: Path) -> No
                 filename_prefix=kind.filename_prefix,
                 label=kind.label,
                 dates=with_lag(dates),
+                session_file=session_file,
+                interactive_relogin=session_file is None,
             )
         except SessionError as e:
             print(f"  {e}\n  The bundle cites the workbook rows instead.")

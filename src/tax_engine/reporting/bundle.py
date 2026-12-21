@@ -14,6 +14,7 @@ The bundle is a self-contained folder (plus a ZIP of it) holding:
 
 import csv
 import shutil
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from html import escape
@@ -380,7 +381,10 @@ def build_bundle(
 
 
 def write_bundle(
-    report: TaxYearReport, output_dir: Path = Path("output"), make_zip: bool = True
+    report: TaxYearReport,
+    output_dir: Path = Path("output"),
+    make_zip: bool = True,
+    register: Callable[[str, Path], None] | None = None,
 ) -> BundleResult:
     year, evidence = report.year, report.evidence
     if year is None or evidence is None:
@@ -397,6 +401,8 @@ def write_bundle(
     report_pdf = bundle_dir / f"00_Steuerbericht_{year}.pdf"
     result = BundleResult(year=year, directory=bundle_dir, report_pdf=report_pdf)
     _archive_transactions(report, data_dir, result)
+    if register is not None:
+        register("transactions", data_dir / "transactions.csv")
     result.warnings.extend(f"Referenced document not found: {m}" for m in evidence.missing)
     if evidence.undocumented_events:
         result.warnings.append(
@@ -415,6 +421,8 @@ def write_bundle(
             render_html(report),
             report_pdf,
         )
+        if register is not None:
+            register("report", report_pdf)
 
         # 2. Cover page for the merged Steuerakt.
         cover = scratch / "cover.pdf"
@@ -447,6 +455,8 @@ def write_bundle(
 
             filed_names[doc.number] = target.name
             result.documents.append(target)
+            if register is not None:
+                register(f"evidence-{doc.number}", target)
 
             separator = scratch / f"{doc.number}_sep.pdf"
             renderer.render(_separator_html(doc, year), separator)
@@ -462,6 +472,8 @@ def write_bundle(
     merge_warnings = _merge_pdfs([p for p in merge_parts if p.exists()], merged)
     result.warnings.extend(merge_warnings)
     result.merged_pdf = merged if merged.exists() else None
+    if register is not None and result.merged_pdf is not None:
+        register("merged", result.merged_pdf)
 
     shutil.rmtree(scratch, ignore_errors=True)
     readme = _readme_text(year, result, evidence)
@@ -473,6 +485,8 @@ def write_bundle(
     if make_zip:
         archive = shutil.make_archive(str(bundle_dir), "zip", root_dir=bundle_dir)
         result.zip_file = Path(archive)
+        if register is not None:
+            register("zip", result.zip_file)
 
     return result
 

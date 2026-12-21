@@ -79,6 +79,7 @@ def test_shared_year_cutoff_keeps_opening_history_and_excludes_future_fx() -> No
     assert report.opening.avg_cost_eur == Decimal("8.0000")
     assert report.summaries[0].total_gains == Decimal("2.4000")
     assert [row.event.event_date for row in report.transactions] == [sale]
+    assert report.sale_acquisition_rows() == {1: (0,)}
 
 
 def test_different_workbook_symbols_cannot_share_a_cost_basis(tmp_path: Path) -> None:

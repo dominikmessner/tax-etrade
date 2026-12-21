@@ -1,18 +1,14 @@
 import { useEffect, useState } from "react";
 import { connect, request, upload } from "./api";
-import type { Action, Reference, Report, Row, Run, Settings, Source } from "./api";
+import type { Action, Report, Row, Run, Settings, Source } from "./api";
 import { formatDate } from "./dates";
+import { Results, referenceText } from "./Results";
 
 const steps = ["Year", "Import", "Review", "Results"] as const;
 const types = { BUY: "Purchases", VEST: "RSU releases", EXERCISE: "Option exercises", SELL: "Sales" };
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "The local wizard could not complete this request.";
-}
-
-function referenceText(ref: Reference): string {
-  return [ref.file, ref.sheet, ref.rows.length ? `rows ${ref.rows.join(", ")}` : ""]
-    .filter(Boolean).join(" · ");
 }
 
 function TransactionGroup({ label, rows }: { label: string; rows: Row[] }) {
@@ -24,12 +20,13 @@ function TransactionGroup({ label, rows }: { label: string; rows: Row[] }) {
     </summary>
     <table aria-label={label}>
       <thead><tr><th>Date</th><th className="num">Shares</th><th className="num">EUR / share</th><th>E-Trade file</th></tr></thead>
-      <tbody>{rows.map((row, index) => <tr key={index} className={row.warnings.length ? "warning-row" : undefined}>
+      <tbody>{rows.map((row) => <tr key={row.id} className={row.warnings.length ? "warning-row" : undefined}>
         <td><span>Date</span><time dateTime={row.date}>{formatDate(row.date)}</time></td>
         <td className="num"><span>Shares</span>{row.shares}</td>
         <td className="num"><span>EUR / share</span>{row.price_eur}</td>
         <td><span>E-Trade file</span>{row.source ? referenceText(row.source) : "No file linked"}
           {row.confirmation && <small>Confirmation: {referenceText(row.confirmation)}</small>}
+          {row.evidence_number && <small>{row.evidence_number}</small>}
           {row.warnings.map((message) => <small className="row-warning" key={message}>
             <b>Check:</b> {message}
           </small>)}
@@ -38,7 +35,6 @@ function TransactionGroup({ label, rows }: { label: string; rows: Row[] }) {
     </table>
   </details>;
 }
-
 function Transactions({ title, rows }: { title: string; rows: Row[] }) {
   return <section className="transaction-section">
     <h3>{title}</h3>
@@ -59,8 +55,9 @@ export function App() {
   const [problem, setProblem] = useState("");
   const [pending, setPending] = useState(false);
   const [closed, setClosed] = useState(false);
-  const inProgress = run ? ["working", "scanning", "login", "downloading", "uploading"].includes(run.status) : false;
-  const canReview = run?.status === "review" || run?.status === "results";
+  const exporting = run?.status === "exporting";
+  const inProgress = run ? ["working", "scanning", "login", "downloading", "uploading", "exporting"].includes(run.status) : false;
+  const canReview = run?.status === "review" || run?.status === "results" || exporting;
   const report = preview?.id === run?.id ? preview?.report : null;
   const runId = run?.id;
 
@@ -116,16 +113,17 @@ export function App() {
     });
   }
 
-  function action(next: Action) {
+  function action(next: Action, fetchConfirmations?: boolean) {
     if (!run) return;
     if (next === "discard" && !window.confirm("Discard this wizard run? Original files are kept, but you will need to import again.")) return;
     void perform(async () => {
-      setRun(await request<Run | null>(`/runs/${run.id}/actions`, { action: next }));
+      setRun(await request<Run | null>(`/runs/${run.id}/actions`,
+        { action: next, fetch_confirmations: fetchConfirmations }));
       if (next === "discard" || next === "preview") setPreview(null);
     });
   }
 
-const activeStep = !run ? 0 : run.status === "results" ? 3 : run.status === "review" ? 2 : 1;
+  const activeStep = !run ? 0 : run.status === "results" || exporting ? 3 : run.status === "review" ? 2 : 1;
   const provisional = settings && (run?.year ?? Number(year)) === settings.current_year && run?.source !== "demo";
 
   useEffect(() => {
@@ -278,27 +276,9 @@ const activeStep = !run ? 0 : run.status === "results" ? 3 : run.status === "rev
             <button disabled={pending} onClick={() => action("back_to_import")}>Back to import</button>
           </div>
         </section>}
-        {run && report && activeStep === 3 && <section className="panel">
-          <p className="eyebrow">04 / Results</p>
-          <h1>Capital gains and losses</h1>
-          <p>Reviewed Austrian EUR calculation for tax year {run.year}. These figures do not represent your final tax liability.</p>
-          {report.fx_pending && <>
-            <p className="demo" role="note">Some amounts are provisional because the exchange rate has not been published yet. Recalculate to check for new rates and review the updated transactions.</p>
-            <Transactions title="Transactions with provisional exchange rates"
-              rows={[...report.earlier, ...report.transactions].filter((row) => row.fx_pending)} />
-          </>}
-          <dl className="result-values">
-            <div><dt>Realized gains</dt><dd>{report.display.gains} EUR</dd></div>
-            <div><dt>Realized losses</dt><dd>{report.display.losses} EUR</dd></div>
-            <div><dt>Net capital gains or losses</dt><dd>{report.display.net} EUR</dd></div>
-          </dl>
-          <p>Filing fields and document exports are not yet available in the wizard.</p>
-          <div className="actions">
-            {run.actions.includes("preview") && <button disabled={pending} onClick={() => action("preview")}>Recalculate</button>}
-            <button className="primary" disabled={pending} onClick={() => action("review")}>Back to review</button>
-            <button disabled={pending} onClick={() => action("discard")}>Start a new run</button>
-          </div>
-        </section>}
+        {run && report && activeStep === 3 && <Results report={report} run={run} pending={pending} action={action}
+          provisionalRows={<Transactions title="Transactions with provisional exchange rates"
+            rows={[...report.earlier, ...report.transactions].filter((row) => row.fx_pending)} />} />}
         <footer>Local session · no account or telemetry</footer>
       </>}
     </main>
