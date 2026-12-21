@@ -337,6 +337,7 @@ def test_etrade_expiry_login_resume_cancel_and_forget(tmp_path, monkeypatch):
             progress(1, 3)
         return None if step == "rsu" else 3
 
+    monkeypatch.setattr(web, "stockplan_account", lambda _: "account-a")
     monkeypatch.setattr(web, "login", login)
     monkeypatch.setattr(web, "download_step", download)
     with client(tmp_path) as api:
@@ -369,6 +370,59 @@ def test_etrade_expiry_login_resume_cancel_and_forget(tmp_path, monkeypatch):
             == 204
         )
         assert not saved.exists()
+
+
+def test_etrade_switching_accounts_restarts_without_prior_downloads(tmp_path, monkeypatch):
+    saved = tmp_path / "input" / "etrade_session.json"
+    saved.parent.mkdir()
+    saved.write_text("{}")
+    account = "account-a"
+    calls = []
+
+    def login(session, *, checkpoint):
+        nonlocal account
+        checkpoint()
+        account = "account-b"
+
+    def download(step, inbox, session, progress):
+        calls.append((account, step))
+        if account == "account-a":
+            inbox.mkdir(exist_ok=True)
+            (inbox / f"{step}.part").touch()
+            if step == "options":
+                raise SessionError("expired")
+        else:
+            assert not inbox.exists()
+        return 1
+
+    monkeypatch.setattr(web, "stockplan_account", lambda _: account)
+    monkeypatch.setattr(web, "login", login)
+    monkeypatch.setattr(web, "download_step", download)
+    with client(tmp_path) as api:
+        authorize(api)
+        run = start(api, "etrade")
+        url = f"/api/runs/{run['id']}"
+        assert act(api, url, "use_saved").status_code == 200
+        state = wait_for(api, url, "import")
+        assert state["error"]["code"] == "sign_in_required"
+        assert [step["state"] for step in state["progress"]] == [
+            "complete",
+            "complete",
+            "paused",
+            "pending",
+        ]
+        assert act(api, url, "login").status_code == 200
+        state = wait_for(api, url, "import")
+        assert state["error"] is None
+        assert calls == [
+            ("account-a", "benefit"),
+            ("account-a", "orders"),
+            ("account-a", "options"),
+            ("account-b", "benefit"),
+            ("account-b", "orders"),
+            ("account-b", "options"),
+            ("account-b", "rsu"),
+        ]
 
 
 @pytest.mark.e2e

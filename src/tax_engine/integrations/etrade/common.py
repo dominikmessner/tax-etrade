@@ -42,6 +42,7 @@ PDF_ATTEMPTS = 3
 
 ETRADE_ORIGIN = "https://us.etrade.com"
 CONFIRMATIONS_API = "/webapisp/stockplan/ah/confirmations.json"
+CONFIRMATIONS_SECTION = "stockPlanConfirmations"
 PDF_API = "/webapisp/stockplan/pdf/"
 # The PDF endpoint and the name of its id parameter for each benefit type, as the
 # confirmations page builds the link: release confirmations take a ``cId``,
@@ -358,6 +359,31 @@ def fetch_history(
     return start, request_payload(response.request), data
 
 
+def _confirmations_ready(page: Page) -> Locator:
+    return page.locator(BENEFIT_TYPE_SELECTOR)
+
+
+def _employee_id(payload: dict[str, Any]) -> str:
+    employee_id = str(payload.get("encryptedEmployeeId") or "")
+    if not employee_id:
+        raise DownloadError("the confirmations request carries no employee id")
+    return employee_id
+
+
+def stockplan_account(session_file: Path) -> str:
+    """Read the current Stock Plan identity without downloading documents."""
+    with stockplan_page(
+        CONFIRMATIONS_SECTION, ready=_confirmations_ready, session_file=session_file
+    ) as page:
+        _, payload, _ = fetch_history(
+            page,
+            api_path=CONFIRMATIONS_API,
+            year_dropdown=page.locator(YEAR_DROPDOWN_SELECTOR),
+            benefit_type="G",
+        )
+    return _employee_id(payload)
+
+
 class ConfirmationFile(NamedTuple):
     """One entry of E-Trade's confirmations list and the file it is saved as."""
 
@@ -434,10 +460,8 @@ def download_confirmations(
     Returns the paths of the selected confirmations, all present on disk.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
-    section = "stockPlanConfirmations"
-
-    def ready(p: Page) -> Locator:
-        return p.locator(BENEFIT_TYPE_SELECTOR)
+    section = CONFIRMATIONS_SECTION
+    ready = _confirmations_ready
 
     def list_confirmations(page: Page) -> tuple[str, list[ConfirmationFile]]:
         _, payload, data = fetch_history(
@@ -451,10 +475,9 @@ def download_confirmations(
             raise DownloadError(
                 f"E-Trade could not list {label} confirmations: {listing.get('errorMessage')!r}"
             )
-        employee_id = str(payload.get("encryptedEmployeeId") or "")
-        if not employee_id:
-            raise DownloadError("the confirmations request carries no employee id")
-        return employee_id, confirmation_files(listing.get("confirmations") or [], filename_prefix)
+        return _employee_id(payload), confirmation_files(
+            listing.get("confirmations") or [], filename_prefix
+        )
 
     with stockplan_page(
         section, ready=ready, **({"session_file": session_file} if session_file is not None else {})

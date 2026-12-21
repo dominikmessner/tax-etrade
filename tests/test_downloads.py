@@ -455,6 +455,21 @@ def test_wizard_orders_step_rejects_missing_history(tmp_path: Path) -> None:
         download_step("orders", tmp_path, tmp_path / "session.json", lambda *_: None)
 
 
+def test_stockplan_account_is_available_with_no_confirmations(tmp_path: Path) -> None:
+    session = tmp_path / "session.json"
+    with (
+        patch.object(etrade_common, "stockplan_page") as browser,
+        patch.object(
+            etrade_common,
+            "fetch_history",
+            return_value=(date(2025, 1, 1), {"encryptedEmployeeId": "account-a"}, {}),
+        ) as history,
+    ):
+        assert etrade_common.stockplan_account(session) == "account-a"
+    assert browser.call_args.kwargs["session_file"] == session
+    assert history.call_args.kwargs["api_path"] == etrade_common.CONFIRMATIONS_API
+
+
 def _two_confirmations() -> tuple[date, dict[str, str], dict[str, Any]]:
     """What fetch_history returns for two RSU confirmations on 2025-05-15."""
     data = {

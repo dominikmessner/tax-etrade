@@ -10,6 +10,7 @@ from datetime import date
 from functools import partial
 from os import devnull
 from pathlib import Path
+from shutil import rmtree
 from tempfile import TemporaryDirectory
 from threading import Event
 from typing import Literal, TypeVar
@@ -22,7 +23,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from ..integrations.etrade.common import SESSION_FILE, DownloadCancelled, SessionError
+from ..integrations.etrade.common import (
+    SESSION_FILE,
+    DownloadCancelled,
+    SessionError,
+    stockplan_account,
+)
 from ..integrations.etrade.login import login
 from ..models import InputDataError
 from ..workflow import NoYearData, RateResolutionError
@@ -94,6 +100,7 @@ class Run:
     staging: TemporaryDirectory[str] | None = None
     cancel: Event = field(default_factory=Event)
     progress: dict[str, dict[str, str | int | None]] = field(default_factory=dict)
+    broker_account: str | None = None
     broker_ready: bool = False
     needs_login: bool = False
     saved_session: bool = False
@@ -102,6 +109,12 @@ class Run:
 
     def inbox(self, fallback: Path) -> Path:
         return Path(self.staging.name) / "input" if self.staging else fallback
+
+    def reset_broker_progress(self) -> None:
+        self.progress = {step: {"state": "pending", "done": None, "total": None} for step in STEPS}
+        self.manifest = Manifest((), ())
+        self.report = None
+        self.broker_ready = False
 
     def actions(self) -> tuple[str, ...]:
         if self.status == "import" and self.report is not None:
@@ -347,6 +360,13 @@ def create_app(
         current.needs_login = False
         current.status = "downloading"
         inbox = current.inbox(input_dir)
+        account = await asyncio.to_thread(quiet_call, partial(stockplan_account, session_file))
+        checkpoint()
+        if current.broker_account is not None and current.broker_account != account:
+            if current.staging is not None and inbox.exists():
+                await asyncio.to_thread(rmtree, inbox)
+            current.reset_broker_progress()
+        current.broker_account = account
         loop = asyncio.get_running_loop()
         for step, entry in current.progress.items():
             if entry["state"] in {"complete", "skipped"}:
@@ -456,9 +476,7 @@ def create_app(
         if data.source in {"manual", "etrade"}:
             run.staging = TemporaryDirectory(prefix="tax-ui-import-")
         if data.source == "etrade":
-            run.progress = {
-                step: {"state": "pending", "done": None, "total": None} for step in STEPS
-            }
+            run.reset_broker_progress()
             run.saved_session = saved_session()
             run.needs_login = not run.saved_session
         if data.source == "existing":
