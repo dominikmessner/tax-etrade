@@ -82,8 +82,13 @@ def test_demo_in_browser(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
                 expect(page.get_by_role("heading", name="Review your transactions")).to_be_visible(
                     timeout=15000
                 )
-                page.get_by_text("Sales 3", exact=True).click()
-                expect(page.get_by_role("cell", name="15.11.2021", exact=True)).to_be_visible()
+                sale_date = page.get_by_role("cell", name="15.11.2021", exact=True)
+                if not sale_date.is_visible():
+                    activity = page.locator("section").filter(
+                        has=page.get_by_role("heading", name="Activity in 2021")
+                    )
+                    activity.locator("summary").filter(has_text="Sales").last.click()
+                expect(sale_date).to_be_visible()
                 capture("03-review")
                 confirm = page.get_by_role("button", name="Confirm review")
                 confirm.scroll_into_view_if_needed()
