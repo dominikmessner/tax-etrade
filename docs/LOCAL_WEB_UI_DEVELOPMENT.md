@@ -35,7 +35,12 @@ session file. Staged imports are discarded when you start a new run or quit.
 
 **Start with E-Trade** opens a separate visible Chromium window after you
 choose to sign in. Verify the broker's address in that window. A saved
-session may have expired; the wizard can pause for another sign-in.
+session may have expired; the wizard can pause for another sign-in. Signing in
+to a different E-Trade account discards this run's staged downloads and
+restarts the import. As with the CLI, keep only the signed-in account's
+`orders/orders.xlsx` in the configured input directory: the wizard automatically
+preserves orders older than E-Trade's download window from that local workbook
+and does not change the workbook.
 **Forget saved session** removes only the local session file, not the
 broker's session. Automated access may be restricted by E-Trade's terms.
 

@@ -325,9 +325,10 @@ def test_etrade_expiry_login_resume_cancel_and_forget(tmp_path, monkeypatch):
         assert session == saved
         calls.append("login")
 
-    def download(step, inbox, session, progress):
+    def download(step, inbox, session, progress, *, input_dir):
         assert inbox != saved.parent
         assert session == saved
+        assert input_dir == saved.parent
         calls.append(step)
         if step == "orders" and calls.count("orders") == 1:
             raise SessionError("expired")
@@ -384,7 +385,7 @@ def test_etrade_switching_accounts_restarts_without_prior_downloads(tmp_path, mo
         checkpoint()
         account = "account-b"
 
-    def download(step, inbox, session, progress):
+    def download(step, inbox, session, progress, *, input_dir):
         calls.append((account, step))
         if account == "account-a":
             inbox.mkdir(exist_ok=True)

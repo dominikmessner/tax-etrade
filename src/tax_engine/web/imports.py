@@ -12,6 +12,7 @@ from ..integrations.etrade.download_all import needs_rsu_fallback
 from ..integrations.etrade.download_espp import download_benefit_history
 from ..integrations.etrade.download_orders import download_orders
 from ..loaders import ESPP_CONFIRMATIONS_DIR, ESPP_FILE, OPTIONS_DIR, ORDERS_FILE, RSU_DIR
+from .preview import MAX_FILE_SIZE
 
 STEPS = {
     "benefit": "Benefit History",
@@ -107,12 +108,24 @@ def stage_file(upload: Path, inbox: Path, name: str) -> tuple[Path | None, str]:
 Progress = Callable[[int, int], None]
 
 
-def download_step(step: str, inbox: Path, session: Path, progress: Progress) -> int | None:
+def download_step(
+    step: str, inbox: Path, session: Path, progress: Progress, *, input_dir: Path | None = None
+) -> int | None:
     if step == "benefit":
         download_benefit_history(inbox / ESPP_FILE, session_file=session)
         return 1
     if step == "orders":
-        return download_orders(inbox / ORDERS_FILE, session_file=session, allow_empty=True)
+        archive = input_dir / ORDERS_FILE if input_dir is not None else None
+        if archive is not None and (
+            archive.parent.is_symlink()
+            or archive.is_symlink()
+            or not archive.is_file()
+            or archive.stat().st_size > MAX_FILE_SIZE
+        ):
+            archive = None
+        return download_orders(
+            inbox / ORDERS_FILE, session_file=session, allow_empty=True, archive=archive
+        )
     if step == "rsu" and not needs_rsu_fallback(inbox):
         return None
     options = step == "options"

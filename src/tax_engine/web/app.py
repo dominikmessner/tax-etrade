@@ -383,7 +383,10 @@ def create_app(
 
             try:
                 count = await asyncio.to_thread(
-                    quiet_call, partial(download_step, step, inbox, session_file, progress)
+                    quiet_call,
+                    partial(
+                        download_step, step, inbox, session_file, progress, input_dir=input_dir
+                    ),
                 )
             except DownloadCancelled:
                 entry["state"] = "paused"

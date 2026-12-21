@@ -15,6 +15,7 @@ from typing import Any
 import pandas as pd
 from playwright.sync_api import Locator, Page
 
+from ...ingestion.orders import parse_order_date
 from .common import DownloadError, fetch_history, run_download, stockplan_page
 
 OUTPUT_DIR = Path("input/orders")
@@ -154,14 +155,14 @@ def merge_with_older_orders(new: pd.DataFrame, existing_file: Path, start: date)
     existing = pd.read_excel(existing_file)
     if "Order Date" not in existing.columns:
         return new
-    order_dates = pd.to_datetime(existing["Order Date"], format="%m/%d/%Y", errors="coerce")
+    order_dates = existing["Order Date"].map(parse_order_date)
     unreadable = order_dates.isna()
     if unreadable.any():
         print(
             f"  WARNING: {int(unreadable.sum())} row(s) in {existing_file} have an unreadable "
             "Order Date and are kept as they are; check them for duplicates."
         )
-    older = existing[unreadable | (order_dates < pd.Timestamp(start))]
+    older = existing[unreadable | (order_dates < start)]
     if older.empty:
         return new
     print(f"Keeping {len(older)} order(s) from before {start:%m/%d/%Y} already in {existing_file}.")
@@ -173,7 +174,11 @@ def _ready(page: Page) -> Locator:
 
 
 def download_orders(
-    target: Path = OUTPUT_FILE, *, session_file: Path | None = None, allow_empty: bool = False
+    target: Path = OUTPUT_FILE,
+    *,
+    session_file: Path | None = None,
+    allow_empty: bool = False,
+    archive: Path | None = None,
 ) -> int:
     with stockplan_page(
         "orders",
@@ -196,20 +201,22 @@ def download_orders(
     print(f"E-Trade returned {len(records)} order(s) since {start:%m/%d/%Y}.")
 
     rows = orders_from_api(records)
-    if not rows:
-        if (
-            allow_empty
-            and not listing.get("hasError")
-            and (isinstance(raw_records, list) or (raw_records is None and str(expected) == "0"))
-        ):
-            return 0
+    if not rows and not (
+        allow_empty
+        and not listing.get("hasError")
+        and (isinstance(raw_records, list) or (raw_records is None and str(expected) == "0"))
+    ):
         raise DownloadError(
             f"E-Trade returned no executed orders since {start:%m/%d/%Y}; "
             f"{target} was left unchanged."
         )
+    if not rows and archive is None:
+        return 0
 
+    merged = merge_with_older_orders(pd.DataFrame(rows), archive or target, start)
+    if merged.empty:
+        return 0
     target.parent.mkdir(parents=True, exist_ok=True)
-    merged = merge_with_older_orders(pd.DataFrame(rows), target, start)
     pending = target.with_suffix(".part.xlsx")
     try:
         merged.to_excel(pending, index=False)
