@@ -334,6 +334,21 @@ class TestECBRateFetcherDateRange:
         assert "startPeriod=2021-05-03" in call_url
         assert "endPeriod=2021-05-18" in call_url
 
+    def test_publication_check_does_not_mark_a_historical_weekend(self):
+        saturday = date(2021, 5, 15)
+        friday = date(2021, 5, 14)
+        monday = date(2021, 5, 17)
+        observations = {friday: Decimal("0.80"), monday: Decimal("0.90")}
+
+        def fetch(start, end):
+            return {day: rate for day, rate in observations.items() if start <= day <= end}
+
+        with patch.object(ECBRateFetcher, "_fetch_rates_for_period", side_effect=fetch):
+            quotes = ECBRateFetcher.get_rates_bulk([saturday], check_publication=True)
+
+        assert quotes == {saturday: observations[friday]}
+        assert not quotes.provisional_dates
+
     def test_handles_year_boundary(self):
         """Test rate fetching across year boundary."""
         xml_year_boundary = """<?xml version="1.0" encoding="UTF-8"?>

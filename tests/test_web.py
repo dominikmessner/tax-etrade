@@ -10,9 +10,11 @@ from fastapi.testclient import TestClient
 
 from tax_engine.cli_main import main as cli_main
 from tax_engine.demo_inputs import create_demo_inputs, demo_rates
+from tax_engine.integrations.ecb_rates import ECBRateFetcher, RateQuotes
 from tax_engine.models import EventType, StockEvent
 from tax_engine.web import app as web
 from tax_engine.web.preview import MAX_FILE_SIZE, _row_warnings, inspect_inputs
+from tax_engine.workflow import load_inputs
 
 HOST = "127.0.0.1:5678"
 ORIGIN = f"http://{HOST}"
@@ -271,13 +273,63 @@ def test_offline_demo_preview(tmp_path: Path, monkeypatch) -> None:
         assert not (tmp_path / "input").exists()
 
 
+@pytest.mark.parametrize("reopen", [False, True])
+def test_preview_refreshes_rates_after_ecb_publication(tmp_path: Path, monkeypatch, reopen) -> None:
+    path = tmp_path / "input"
+    create_demo_inputs(path)
+    sale_day = date(2021, 11, 15)
+    rates = demo_rates(list({event.event_date for event in load_inputs(path, 2021)}))
+    published_rate = rates.pop(sale_day)
+    rates[date(2021, 11, 12)] = Decimal("0.80")
+    monkeypatch.setattr(ECBRateFetcher, "_rate_cache", {})
+    monkeypatch.setattr(
+        ECBRateFetcher,
+        "_fetch_rates_for_period",
+        lambda start, end: {day: rate for day, rate in rates.items() if start <= day <= end},
+    )
+    with client(tmp_path) as api:
+        authorize(api)
+        run = api.post("/api/runs", json={"source": "existing", "year": 2021}, headers=HEADERS)
+        url = f"/api/runs/{run.json()['id']}"
+        wait_for(api, url, "import")
+        assert act(api, url, "preview").status_code == 200
+        wait_for(api, url, "review")
+        preview = api.get(url + "/report").json()
+        assert preview["fx_pending"] is True
+        sale = next(row for row in preview["transactions"] if row["date"] == sale_day.isoformat())
+        assert sale["price_eur"] == "48.0000"
+        assert any(
+            "exchange rate" in warning and "provisional" in warning for warning in sale["warnings"]
+        )
+        assert preview["display"]["net"] == "99.20"
+        assert act(api, url, "confirm").json()["status"] == "results"
+        assert sale_day not in ECBRateFetcher._rate_cache
+        rates[sale_day] = published_rate
+
+        if reopen:
+            assert api.get("/api/wizard").json()["run"]["status"] == "working"
+        else:
+            assert act(api, url, "review").json()["status"] == "working"
+        wait_for(api, url, "review")
+        updated = api.get(url + "/report").json()
+        assert updated["fx_pending"] is False
+        sale = next(row for row in updated["transactions"] if row["date"] == sale_day.isoformat())
+        assert sale["price_eur"] == "54.0000"
+        assert not any("exchange rate" in warning for warning in sale["warnings"])
+        assert updated["display"]["net"] == "129.20"
+
+
 @pytest.mark.e2e
 def test_existing_files_preview_matches_cli(tmp_path: Path, monkeypatch, capsys) -> None:
     path = tmp_path / "input"
     create_demo_inputs(path)
-    monkeypatch.setattr(
-        "tax_engine.integrations.ecb_rates.ECBRateFetcher.get_rates_bulk", demo_rates
-    )
+
+    def get_rates(dates, **_):
+        quotes = RateQuotes()
+        quotes.update(demo_rates(dates))
+        return quotes
+
+    monkeypatch.setattr(ECBRateFetcher, "get_rates_bulk", get_rates)
     monkeypatch.setattr("tax_engine.pipeline.write_pdf", lambda *_args: True)
     assert cli_main(["--input-dir", str(path), "--year", "2021", "--no-bundle"]) == 0
     cli_lines = capsys.readouterr().out.splitlines()

@@ -26,6 +26,7 @@ export type Report = {
   symbol: string | null;
   date_range: [string, string];
   excluded: number;
+  fx_pending: boolean;
   opening_shares: string;
   opening_average_eur: string;
   gains: string;

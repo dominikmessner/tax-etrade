@@ -154,6 +154,10 @@ const activeStep = !run ? 0 : run.status === "results" ? 3 : run.status === "rev
         {provisional && <p className="demo" role="note">
           <strong>Provisional</strong> This tax year is not finished. The result only covers transactions to date.
         </p>}
+        {canReview && report?.fx_pending && <p className="demo" role="note">
+          <strong>Provisional exchange rates</strong> The latest transactions use the last published ECB rate.
+          Return to Review or reopen this wizard to check for new rates.
+        </p>}
         {problem && <p className="message" role="alert">{problem}</p>}
         {!settings && !problem && <p role="status">Connecting to the local wizard…</p>}
         {settings && !run && <section className="panel">

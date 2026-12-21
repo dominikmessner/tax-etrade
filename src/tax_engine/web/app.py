@@ -59,6 +59,9 @@ class Run:
     error: dict[str, str] | None = None
     report: dict[str, object] | None = None
 
+    def has_pending_rates(self) -> bool:
+        return self.report is not None and self.report.get("fx_pending") is True
+
     def actions(self) -> tuple[str, ...]:
         if self.status == "import" and self.report is not None:
             return ("review", "discard")
@@ -258,6 +261,8 @@ def create_app(
 
     @app.get("/api/wizard")
     async def wizard() -> dict[str, object]:
+        if run is not None and run.status in {"review", "results"} and run.has_pending_rates():
+            start_work(run, "preview_rates")
         current_year = date.today().year
         return {
             "demo_year": DEMO_YEAR,
@@ -347,6 +352,8 @@ def create_app(
             current.status = "results"
         elif data.action == "back_to_import":
             current.status = "import"
+        elif current.has_pending_rates():
+            start_work(current, "preview_rates")
         else:
             current.status = "review"
         return current.snapshot()

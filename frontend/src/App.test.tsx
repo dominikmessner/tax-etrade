@@ -20,7 +20,7 @@ const demo: Run = {
   recognized: [], ignored: [], error: null,
 };
 const report: Report = {
-  symbol: "DEMO", date_range: ["2020-11-27", "2021-11-15"], excluded: 1,
+  symbol: "DEMO", date_range: ["2020-11-27", "2021-11-15"], excluded: 1, fx_pending: false,
   opening_shares: "20", opening_average_eur: "40.0000", gains: "165.20", losses: "-36.00",
   net: "129.20", display: { gains: "165.20", losses: "-36.00", net: "129.20" },
   earlier: [], transactions: [{

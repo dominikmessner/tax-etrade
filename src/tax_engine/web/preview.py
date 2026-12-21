@@ -1,6 +1,7 @@
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from fnmatch import fnmatch
 from os import devnull
 from pathlib import Path
@@ -8,6 +9,7 @@ from shutil import copyfile
 from tempfile import TemporaryDirectory
 
 from ..demo_inputs import NOTICE, create_demo_inputs, demo_rates
+from ..integrations.ecb_rates import ECBRateFetcher
 from ..loaders import ESPP_CONFIRMATIONS_DIR, ESPP_FILE, OPTIONS_DIR, ORDERS_FILE, RSU_DIR
 from ..models import ProcessedEvent, SourceReference, StockEvent
 from ..reporting.year_report import build_year_report
@@ -17,6 +19,23 @@ MAX_FILE_SIZE = 100 * 1024 * 1024
 PROVISIONAL_NOTICE = (
     "This tax year is not finished. This provisional result covers only transactions to date."
 )
+FX_NOTICE = (
+    "The ECB has not yet published exchange rates through all transaction dates. "
+    "The affected amounts use the last published rate and are provisional."
+)
+
+
+class PreviewRates:
+    def __init__(self, demo: bool) -> None:
+        self.demo = demo
+        self.provisional_dates: set[date] = set()
+
+    def __call__(self, dates: list[date]) -> dict[date, Decimal]:
+        if self.demo:
+            return demo_rates(dates)
+        quotes = ECBRateFetcher.get_rates_bulk(dates, check_publication=True)
+        self.provisional_dates = quotes.provisional_dates
+        return quotes
 
 
 @dataclass(frozen=True)
@@ -109,9 +128,15 @@ def _row_warnings(path: Path, event: StockEvent) -> list[str]:
     return warnings
 
 
-def _row(path: Path, pe: ProcessedEvent) -> dict[str, object]:
+def _row(path: Path, pe: ProcessedEvent, provisional_dates: set[date]) -> dict[str, object]:
     event = pe.event
     refs = event.evidence
+    warnings = _row_warnings(path, event)
+    if event.event_date in provisional_dates:
+        warnings.append(
+            "The ECB has not published an exchange rate this recent yet. "
+            "This amount uses the last published rate and is provisional."
+        )
     return {
         "date": event.event_date.isoformat(),
         "type": event.event_type.value,
@@ -119,7 +144,7 @@ def _row(path: Path, pe: ProcessedEvent) -> dict[str, object]:
         "price_eur": str(event.price_eur),
         "source": _reference(path, refs.original if refs else None),
         "confirmation": _reference(path, refs.confirmation if refs else None),
-        "warnings": _row_warnings(path, event),
+        "warnings": warnings,
     }
 
 
@@ -138,8 +163,11 @@ def build_preview(year: int, demo: bool, root: Path, manifest: Manifest) -> dict
             inputs = select_year(
                 load_inputs(path, year, require_readable_options=True), year, through=cutoff
             )
-            result = calculate_year(inputs, year, demo_rates if demo else None)
+            rates = PreviewRates(demo)
+            result = calculate_year(inputs, year, rates)
             notice = NOTICE if demo else PROVISIONAL_NOTICE if cutoff else ""
+            if rates.provisional_dates:
+                notice = " ".join(filter(None, (notice, FX_NOTICE)))
             report = build_year_report(result, year, with_evidence=True, notice=notice)
 
         summary = report.summaries[0]
@@ -152,6 +180,7 @@ def build_preview(year: int, demo: bool, root: Path, manifest: Manifest) -> dict
                 rows[-1].event.event_date.isoformat(),
             ],
             "excluded": inputs.excluded,
+            "fx_pending": bool(rates.provisional_dates),
             "opening_shares": str(report.opening.total_shares),
             "opening_average_eur": str(report.opening.avg_cost_eur),
             "gains": str(summary.total_gains),
@@ -162,6 +191,10 @@ def build_preview(year: int, demo: bool, root: Path, manifest: Manifest) -> dict
                 "losses": f"{summary.total_losses:.2f}",
                 "net": f"{summary.net_gain_loss:.2f}",
             },
-            "earlier": [_row(path, row) for row in report.supporting_transactions],
-            "transactions": [_row(path, row) for row in report.transactions],
+            "earlier": [
+                _row(path, row, rates.provisional_dates) for row in report.supporting_transactions
+            ],
+            "transactions": [
+                _row(path, row, rates.provisional_dates) for row in report.transactions
+            ],
         }
