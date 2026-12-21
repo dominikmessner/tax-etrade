@@ -54,10 +54,16 @@ def test_rate_resolution_preserves_manual_rates_and_imports() -> None:
 
 
 def test_shared_year_cutoff_keeps_opening_history_and_excludes_future_fx() -> None:
-    opening, sale, future = date(2024, 12, 30), date(2025, 1, 2), date(2026, 1, 2)
+    opening, sale, later, future = (
+        date(2024, 12, 30),
+        date(2025, 1, 2),
+        date(2025, 2, 3),
+        date(2026, 1, 2),
+    )
     events = [
         StockEvent(opening, EventType.BUY, Decimal("3.25"), Decimal(10)),
         StockEvent(sale, EventType.SELL, Decimal("1.50"), Decimal(12)),
+        StockEvent(later, EventType.SELL, Decimal(20), Decimal(15)),
         StockEvent(future, EventType.SELL, Decimal(20), Decimal(15)),
     ]
 
@@ -65,9 +71,10 @@ def test_shared_year_cutoff_keeps_opening_history_and_excludes_future_fx() -> No
         assert days == [opening, sale]
         return dict.fromkeys(days, Decimal("0.80"))
 
-    selected = select_year(events, 2025)
+    assert select_year(events, 2025).excluded == 1
+    selected = select_year(events, 2025, through=sale)
     report = build_year_report(calculate_year(selected, 2025, rates), 2025)
-    assert selected.excluded == 1
+    assert selected.excluded == 2
     assert report.opening.total_shares == Decimal("3.25")
     assert report.opening.avg_cost_eur == Decimal("8.0000")
     assert report.summaries[0].total_gains == Decimal("2.4000")

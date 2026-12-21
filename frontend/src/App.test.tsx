@@ -32,7 +32,7 @@ test("uses the 2021 demo, reviews source references and confirms the exact resul
   history.replaceState(null, "", "/#token=one-time-test");
   const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
     if (path.endsWith("/bootstrap")) return response(null, 204);
-    if (path.endsWith("/wizard")) return response({ demo_year: 2021, default_year: 2025, run: null });
+    if (path.endsWith("/wizard")) return response({ demo_year: 2021, default_year: 2025, current_year: 2026, run: null });
     if (path.endsWith("/runs")) return response(demo);
     if (path.endsWith("/report")) return response(report);
     const { action } = JSON.parse(String(init?.body));
@@ -64,7 +64,7 @@ test("resumes an existing-file import on refresh without starting another job", 
     ...demo, source: "existing", year: 2025, recognized: ["orders/orders.xlsx"],
     ignored: [{ file: "notes.txt", reason: "Not a supported broker export." }],
   };
-  const fetchMock = vi.fn(async () => response({ demo_year: 2021, default_year: 2025, run: existing }));
+  const fetchMock = vi.fn(async () => response({ demo_year: 2021, default_year: 2025, current_year: 2026, run: existing }));
   vi.stubGlobal("fetch", fetchMock);
   render(<App />);
   expect(await screen.findByText("orders/orders.xlsx")).toBeTruthy();
@@ -76,7 +76,7 @@ test("highlights and opens transactions with a file or stock warning", async () 
   const review = { ...demo, status: "review" };
   const warnings = ["The stock name or ticker is not recorded.", "The E-Trade file orders/orders.xlsx is missing."];
   const fetchMock = vi.fn(async (path: string) => response(path.endsWith("/wizard")
-    ? { demo_year: 2021, default_year: 2025, run: review }
+    ? { demo_year: 2021, default_year: 2025, current_year: 2026, run: review }
     : { ...report, transactions: [{ ...report.transactions[0], warnings }] }));
   vi.stubGlobal("fetch", fetchMock);
   render(<App />);
@@ -85,4 +85,24 @@ test("highlights and opens transactions with a file or stock warning", async () 
   expect(row?.textContent).toContain(warnings[1]);
   expect(row?.textContent).toContain("orders/orders.xlsx · Orders · rows 3");
   expect(row?.closest("details")?.open).toBe(true);
+});
+
+test("allows the current year and labels it as provisional on Year and Results", async () => {
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path.endsWith("/wizard")) return response({ demo_year: 2021, default_year: 2025, current_year: 2026, run: null });
+    if (path.endsWith("/runs")) return response({ ...demo, source: "existing", year: 2026, status: "results" });
+    return response(report);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  render(<App />);
+  const input = await screen.findByRole("spinbutton");
+  expect(input.getAttribute("max")).toBe("2026");
+  fireEvent.change(input, { target: { value: "2026" } });
+  expect(screen.getByRole("note").textContent).toContain("only covers transactions to date");
+  fireEvent.click(screen.getByRole("button", { name: "Use existing files" }));
+  expect(await screen.findByRole("heading", { name: "Capital gains and losses" })).toBeTruthy();
+  expect(screen.getByRole("note").textContent).toContain("Provisional");
+  expect(fetchMock).toHaveBeenCalledWith("/api/runs", expect.objectContaining({
+    body: JSON.stringify({ source: "existing", year: 2026 }),
+  }));
 });

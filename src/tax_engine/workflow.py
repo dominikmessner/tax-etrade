@@ -1,6 +1,7 @@
 """Shared calculation and preview stages for the CLI and local wizard."""
 
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 from .domain.calculator import CalculationResult, calculate
@@ -38,8 +39,15 @@ def load_inputs(
     return events
 
 
-def select_year(events: list[StockEvent], year: int | None) -> YearInputs:
-    selected = [event for event in events if year is None or event.event_date.year <= year]
+def select_year(
+    events: list[StockEvent], year: int | None, *, through: date | None = None
+) -> YearInputs:
+    selected = [
+        event
+        for event in events
+        if (year is None or event.event_date.year <= year)
+        and (through is None or event.event_date <= through)
+    ]
     return YearInputs(
         selected,
         tuple(sorted({event.event_date.year for event in events})),

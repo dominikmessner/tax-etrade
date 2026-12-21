@@ -125,6 +125,7 @@ export function App() {
   }
 
   const activeStep = !run ? 0 : run.status === "results" ? 3 : run.status === "review" ? 2 : 1;
+  const provisional = settings && (run?.year ?? Number(year)) === settings.current_year && run?.source !== "demo";
 
   return <>
     <header className="site-header">
@@ -145,6 +146,9 @@ export function App() {
           </li>)}
         </ol></nav>
         {run?.source === "demo" && <p className="demo"><strong>DEMO</strong> Synthetic records · not for filing</p>}
+        {provisional && <p className="demo" role="note">
+          <strong>Provisional</strong> This tax year is not finished. The result only covers transactions to date.
+        </p>}
         {problem && <p className="message" role="alert">{problem}</p>}
         {!settings && !problem && <p role="status">Connecting to the local wizard…</p>}
         {settings && !run && <section className="panel">
@@ -153,7 +157,7 @@ export function App() {
           <p>Review the gains and losses for one Austrian tax year and one security. The wizard does not file a return.</p>
           <form onSubmit={(event) => { event.preventDefault(); start("existing"); }}>
             <label htmlFor="tax-year">Tax year</label>
-            <input type="number" id="tax-year" min="1" max={settings.default_year} required value={year}
+            <input type="number" id="tax-year" min="1" max={settings.current_year} required value={year}
               onChange={(event) => setYear(event.target.value)} />
             <div className="actions">
               <button className="primary" type="submit" disabled={pending}>Use existing files</button>

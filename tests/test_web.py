@@ -116,6 +116,7 @@ def test_run_defaults_and_authoritative_transitions(tmp_path: Path, monkeypatch)
         authorize(api)
         defaults = api.get("/api/wizard").json()
         assert defaults["default_year"] == date.today().year - 1
+        assert defaults["current_year"] == date.today().year
         assert defaults["demo_year"] == 2021
         demo = start(api, "demo")
         assert demo["year"] == 2021
@@ -141,6 +142,21 @@ def test_run_defaults_and_authoritative_transitions(tmp_path: Path, monkeypatch)
         assert act(api, url, "discard").json() is None
         assert api.get(url + "/report").status_code == 404
         assert start(api, "existing")["year"] == date.today().year - 1
+
+
+def test_wizard_accepts_current_year_but_not_a_future_year(tmp_path: Path) -> None:
+    year = date.today().year
+    with client(tmp_path) as api:
+        authorize(api)
+        assert (
+            api.post(
+                "/api/runs", json={"source": "existing", "year": year + 1}, headers=HEADERS
+            ).status_code
+            == 422
+        )
+        response = api.post("/api/runs", json={"source": "existing", "year": year}, headers=HEADERS)
+        assert response.status_code == 201
+        assert response.json()["year"] == year
 
 
 def test_retry_refreshes_existing_inputs(tmp_path: Path, monkeypatch) -> None:

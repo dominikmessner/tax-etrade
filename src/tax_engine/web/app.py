@@ -258,9 +258,11 @@ def create_app(
 
     @app.get("/api/wizard")
     async def wizard() -> dict[str, object]:
+        current_year = date.today().year
         return {
             "demo_year": DEMO_YEAR,
-            "default_year": date.today().year - 1,
+            "default_year": current_year - 1,
+            "current_year": current_year,
             "run": run.snapshot() if run is not None else None,
         }
 
@@ -301,13 +303,17 @@ def create_app(
                 409, error("run_exists", "Finish or discard the current run first.")
             )
         year = data.year
+        current_year = date.today().year
         if year is None:
-            year = DEMO_YEAR if data.source == "demo" else date.today().year - 1
-        if not 1 <= year < date.today().year or (
+            year = DEMO_YEAR if data.source == "demo" else current_year - 1
+        if not 1 <= year <= current_year or (
             data.source == "demo" and year not in (2020, 2021, 2022)
         ):
             raise HTTPException(
-                422, error("invalid_year", "Choose a supported completed tax year.")
+                422,
+                error(
+                    "invalid_year", "Choose a supported tax year. Future years are not available."
+                ),
             )
         run = Run(data.source, year)
         if data.source == "existing":

@@ -1,5 +1,6 @@
 from contextlib import redirect_stdout
 from dataclasses import dataclass
+from datetime import date
 from fnmatch import fnmatch
 from os import devnull
 from pathlib import Path
@@ -13,6 +14,9 @@ from ..reporting.year_report import build_year_report
 from ..workflow import calculate_year, load_inputs, select_year
 
 MAX_FILE_SIZE = 100 * 1024 * 1024
+PROVISIONAL_NOTICE = (
+    "This tax year is not finished. This provisional result covers only transactions to date."
+)
 
 
 @dataclass(frozen=True)
@@ -129,11 +133,14 @@ def build_preview(year: int, demo: bool, root: Path, manifest: Manifest) -> dict
             else:
                 path.mkdir()
                 _stage(root, path, manifest)
-            inputs = select_year(load_inputs(path, year, require_readable_options=True), year)
-            result = calculate_year(inputs, year, demo_rates if demo else None)
-            report = build_year_report(
-                result, year, with_evidence=True, notice=NOTICE if demo else ""
+            today = date.today()
+            cutoff = today if year == today.year else None
+            inputs = select_year(
+                load_inputs(path, year, require_readable_options=True), year, through=cutoff
             )
+            result = calculate_year(inputs, year, demo_rates if demo else None)
+            notice = NOTICE if demo else PROVISIONAL_NOTICE if cutoff else ""
+            report = build_year_report(result, year, with_evidence=True, notice=notice)
 
         summary = report.summaries[0]
         rows = report.supporting_transactions + report.transactions

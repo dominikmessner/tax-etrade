@@ -35,7 +35,7 @@ export type Report = {
   earlier: Row[];
   transactions: Row[];
 };
-export type Settings = { demo_year: number; default_year: number; run: Run | null };
+export type Settings = { demo_year: number; default_year: number; current_year: number; run: Run | null };
 
 export async function request<T>(path: string, data?: object): Promise<T> {
   const response = await fetch(`/api${path}`, data === undefined ? undefined : {
