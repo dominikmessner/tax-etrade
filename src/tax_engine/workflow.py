@@ -27,8 +27,12 @@ class YearInputs:
     excluded: int
 
 
-def load_inputs(input_dir: Path, year: int | None) -> list[StockEvent]:
-    events = load_all_events(input_dir)
+def load_inputs(
+    input_dir: Path, year: int | None, *, require_readable_options: bool = False
+) -> list[StockEvent]:
+    events = load_all_events(
+        input_dir, required_options_through_year=year if require_readable_options else None
+    )
     if year is not None:
         attach_confirmations(events, input_dir)
     return events

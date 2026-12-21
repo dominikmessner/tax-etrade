@@ -15,6 +15,7 @@ import pytest
 from tax_engine.loaders import load_options_stock_events
 from tax_engine.models import EventType, InputDataError
 from tax_engine.options_parser import load_options_events, parse_options_pdf
+from tax_engine.workflow import load_inputs, select_year
 
 # =============================================================================
 # Helpers
@@ -287,6 +288,23 @@ class TestParseOptionsPdfInvalidCases:
 
 class TestLoadOptionsEvents:
     """Tests for the load_options_events directory loader."""
+
+    def test_unreadable_options_only_block_years_they_could_affect(self, tmp_path):
+        options = tmp_path / "options"
+        options.mkdir()
+        (options / "2022.pdf").touch()
+        (options / "2023.pdf").touch()
+
+        def open_confirmation(path):
+            if path.name == "2022.pdf":
+                return _make_mock_pdf(CASH_EXERCISE_TEXT, CASH_EXERCISE_TABLES)
+            return _make_mock_pdf(SAME_DAY_SALE_TEXT, [[["Exercise Market Value", "unreadable"]]])
+
+        with patch("pdfplumber.open", side_effect=open_confirmation):
+            year = select_year(load_inputs(tmp_path, 2022, require_readable_options=True), 2022)
+            assert [event.event_date for event in year.events] == [date(2022, 3, 15)]
+            with pytest.raises(InputDataError, match=r"Unreadable options confirmation: 2023\.pdf"):
+                load_inputs(tmp_path, 2023, require_readable_options=True)
 
     def test_load_nonexistent_directory_returns_empty(self, tmp_path):
         """Non-existent directory returns empty list without error."""

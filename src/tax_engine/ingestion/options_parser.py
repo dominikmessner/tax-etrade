@@ -58,21 +58,32 @@ def _parse_usd(value: str) -> Decimal | None:
         return None
 
 
-def parse_options_pdf(pdf_path: Path) -> OptionsExercise | None:
+def parse_options_pdf(
+    pdf_path: Path, *, required_through_year: int | None = None
+) -> OptionsExercise | None:
     """
     Parse a single options exercise confirmation PDF.
 
-    Returns an OptionsExercise dataclass or None if parsing fails.
+    Returns None if parsing fails, unless the date is unknown or falls on or
+    before the year for which readable confirmations are required.
     """
+
+    def unreadable(reason: str, exercise_date: date | None = None) -> None:
+        print(f"Warning: {reason}")
+        if required_through_year is not None and (
+            exercise_date is None or exercise_date.year <= required_through_year
+        ):
+            raise InputDataError(f"Unreadable options confirmation: {pdf_path.name}")
+
     try:
         pdf_context = pdfplumber.open(pdf_path)
     except Exception as e:
-        print(f"Warning: Could not open {pdf_path.name}: {e}")
+        unreadable(f"Could not open {pdf_path.name}: {e}")
         return None
 
     with pdf_context as pdf:
         if not pdf.pages:
-            print(f"Warning: No pages in {pdf_path.name}")
+            unreadable(f"No pages in {pdf_path.name}")
             return None
 
         page = pdf.pages[0]
@@ -81,7 +92,7 @@ def parse_options_pdf(pdf_path: Path) -> OptionsExercise | None:
         # Extract exercise date from text (format: MM/DD/YYYY after "Exercise Date:")
         date_match = re.search(r"Exercise Date:\s*(\d{2}/\d{2}/\d{4})", full_text)
         if not date_match:
-            print(f"Warning: Could not find exercise date in {pdf_path.name}")
+            unreadable(f"Could not find exercise date in {pdf_path.name}")
             return None
         exercise_date = datetime.strptime(date_match.group(1), "%m/%d/%Y").date()
 
@@ -106,7 +117,10 @@ def parse_options_pdf(pdf_path: Path) -> OptionsExercise | None:
         fmv_str = table_data.get("Exercise Market Value", "")
         fmv_usd = _parse_usd(fmv_str)
         if fmv_usd is None:
-            print(f"Warning: Could not parse Exercise Market Value '{fmv_str}' in {pdf_path.name}")
+            unreadable(
+                f"Could not parse Exercise Market Value '{fmv_str}' in {pdf_path.name}",
+                exercise_date,
+            )
             return None
 
         grant_price_str = table_data.get("Grant Price", "")
@@ -116,7 +130,10 @@ def parse_options_pdf(pdf_path: Path) -> OptionsExercise | None:
         try:
             shares_exercised = Decimal(shares_str)
         except InvalidOperation:
-            print(f"Warning: Could not parse Shares Exercised '{shares_str}' in {pdf_path.name}")
+            unreadable(
+                f"Could not parse Shares Exercised '{shares_str}' in {pdf_path.name}",
+                exercise_date,
+            )
             return None
 
         # Same-day sale fields
@@ -146,7 +163,9 @@ def parse_options_pdf(pdf_path: Path) -> OptionsExercise | None:
         )
 
 
-def load_options_events(options_dir: Path = Path("input/options")) -> list["OptionsExercise"]:
+def load_options_events(
+    options_dir: Path = Path("input/options"), *, required_through_year: int | None = None
+) -> list["OptionsExercise"]:
     """
     Load all options exercise confirmations from the given directory.
 
@@ -164,7 +183,7 @@ def load_options_events(options_dir: Path = Path("input/options")) -> list["Opti
     seen: dict[str, OptionsExercise] = {}
     by_details: dict[tuple[object, ...], OptionsExercise] = {}
     for pdf_path in pdf_files:
-        result = parse_options_pdf(pdf_path)
+        result = parse_options_pdf(pdf_path, required_through_year=required_through_year)
         if result:
             # Without an order number, only identical files prove a duplicate.
             key = result.order_number or "pdf:" + hashlib.sha256(pdf_path.read_bytes()).hexdigest()

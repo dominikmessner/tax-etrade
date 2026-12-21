@@ -104,7 +104,7 @@ def build_preview(year: int, demo: bool, root: Path, manifest: Manifest) -> dict
             else:
                 path.mkdir()
                 _stage(root, path, manifest)
-            inputs = select_year(load_inputs(path, year), year)
+            inputs = select_year(load_inputs(path, year, require_readable_options=True), year)
             result = calculate_year(inputs, year, demo_rates if demo else None)
             report = build_year_report(
                 result, year, with_evidence=True, notice=NOTICE if demo else ""

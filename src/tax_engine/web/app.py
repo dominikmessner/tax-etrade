@@ -96,6 +96,8 @@ def failure(exc: Exception) -> dict[str, str]:
     message = str(exc)
     if isinstance(exc, InputDataError) and message.startswith("Mixed securities:"):
         return error("mixed_symbols", "Separate the securities and start again.")
+    if isinstance(exc, InputDataError) and message.startswith("Unreadable options confirmation: "):
+        return error("unreadable_options", message + ". Replace or remove this file and retry.")
     if isinstance(exc, ValueError) and message.startswith("Cannot sell "):
         sale = re.search(r"\b\d{4}-\d{2}-\d{2}\b", message)
         day = f" on {sale[0]}" if sale else ""
