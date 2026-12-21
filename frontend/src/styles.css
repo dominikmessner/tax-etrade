@@ -29,6 +29,7 @@ h1 { @apply mb-4 text-3xl leading-tight font-bold tracking-tight sm:text-4xl; }
 h2, h3 { @apply mt-5 mb-2 text-lg font-bold; }
 label { @apply mt-5 mb-1 block text-sm font-semibold; }
 input { @apply w-36 rounded-md border px-3 py-2; border-color: #6b8080; }
+.file-picker { @apply mb-3 w-full max-w-md; }
 .actions { @apply my-5 flex flex-wrap gap-2; }
 button { @apply cursor-pointer rounded-md border bg-white px-3 py-2 font-semibold; border-color: #6b8080; }
 button:hover { background: #e8f2f0; }

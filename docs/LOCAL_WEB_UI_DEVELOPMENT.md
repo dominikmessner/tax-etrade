@@ -1,6 +1,6 @@
 # Run the local wizard from a checkout
 
-Phase 1 is opt-in. The CLI and existing desktop launchers have not changed.
+The wizard is opt-in. The CLI and existing desktop launchers have not changed.
 From the repository root, with Python 3.12, uv, and Node 20.19+ or 22.12+:
 
 ```sh
@@ -27,8 +27,17 @@ standalone Vite dev server does not have access to the authenticated API.
 **Use existing files** checks the usual `input/` layout, or pass
 `--input-dir /path/to/input`. The wizard lists recognized and ignored files
 before calculating. Real previews may contact the ECB for missing rates.
-They do not contact E-Trade. Temporary copies are removed after preview;
-no wizard PDFs or ZIPs are saved in this phase.
+They do not contact E-Trade. Temporary copies are removed after preview.
+For **Select files manually**, download Benefit History using **Download
+Expanded**, export sell orders, and download applicable option exercise
+confirmations. Select the XLSX/PDF files together; do not include a brokerage
+session file. Staged imports are discarded when you start a new run or quit.
+
+**Start with E-Trade** opens a separate visible Chromium window after you
+choose to sign in. Verify the broker's address in that window. A saved
+session may have expired; the wizard can pause for another sign-in.
+**Forget saved session** removes only the local session file, not the
+broker's session. Automated access may be restricted by E-Trade's terms.
 
 Frontend checks: `npm --prefix frontend test` and
 `npm --prefix frontend run build`.

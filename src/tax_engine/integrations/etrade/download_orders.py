@@ -172,8 +172,12 @@ def _ready(page: Page) -> Locator:
     return page.locator(YEAR_FILTER_SELECTOR)
 
 
-def download_orders() -> None:
-    with stockplan_page("orders", ready=_ready) as page:
+def download_orders(target: Path = OUTPUT_FILE, *, session_file: Path | None = None) -> int:
+    with stockplan_page(
+        "orders",
+        ready=_ready,
+        **({"session_file": session_file} if session_file is not None else {}),
+    ) as page:
         start, _, data = fetch_history(
             page, api_path=ORDERS_API, year_dropdown=page.locator(YEAR_FILTER_SELECTOR)
         )
@@ -184,7 +188,7 @@ def download_orders() -> None:
     if expected is not None and str(expected).isdigit() and int(expected) != len(records):
         raise DownloadError(
             f"E-Trade reports {expected} orders but sent {len(records)}; "
-            f"{OUTPUT_FILE} was left unchanged."
+            f"{target} was left unchanged."
         )
     print(f"E-Trade returned {len(records)} order(s) since {start:%m/%d/%Y}.")
 
@@ -192,13 +196,19 @@ def download_orders() -> None:
     if not rows:
         raise DownloadError(
             f"E-Trade returned no executed orders since {start:%m/%d/%Y}; "
-            f"{OUTPUT_FILE} was left unchanged."
+            f"{target} was left unchanged."
         )
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    merged = merge_with_older_orders(pd.DataFrame(rows), OUTPUT_FILE, start)
-    merged.to_excel(OUTPUT_FILE, index=False)
-    print(f"Saved {len(rows)} order(s) to {OUTPUT_FILE}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    merged = merge_with_older_orders(pd.DataFrame(rows), target, start)
+    pending = target.with_suffix(".part.xlsx")
+    try:
+        merged.to_excel(pending, index=False)
+        pending.replace(target)
+    finally:
+        pending.unlink(missing_ok=True)
+    print(f"Saved {len(rows)} order(s) to {target}")
+    return len(rows)
 
 
 def main() -> int:

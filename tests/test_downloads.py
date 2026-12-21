@@ -243,6 +243,16 @@ class TestWaitForRelogin:
             etrade_common.wait_for_relogin(page, "orders", _ready)
         assert page.saved_to is None
 
+    def test_wizard_can_cancel_while_waiting_for_login(self) -> None:
+        page: Any = FakePage(["https://us.etrade.com/etx/pxy/login"])
+        checkpoint = Mock(side_effect=[None, etrade_common.DownloadCancelled()])
+
+        with pytest.raises(etrade_common.DownloadCancelled):
+            etrade_common.wait_for_login(page, "benefitHistory", _ready, 60, checkpoint=checkpoint)
+
+        assert checkpoint.call_count == 2
+        assert page.saved_to is None
+
 
 def _order(
     trade_id: int,
