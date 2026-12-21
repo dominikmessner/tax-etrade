@@ -20,6 +20,8 @@ from tax_engine.confirmations import (
     parse_espp_text,
 )
 from tax_engine.evidence import build_evidence_index, confirmations
+from tax_engine.integrations.etrade import common
+from tax_engine.integrations.etrade import login as etrade_login
 from tax_engine.loaders import (
     ESPP_FILE,
     RSU_DIR,
@@ -423,3 +425,37 @@ class TestDownloadMissing:
         monkeypatch.setattr("tax_engine.integrations.etrade.common.download_confirmations", fail)
         confirmations.download_missing({EventType.VEST: {date(2025, 5, 15)}}, tmp_path)
         assert "cites the workbook rows instead" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("retry_expires", [False, True])
+    def test_expired_explicit_session_is_renewed_once(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        capsys: pytest.CaptureFixture[str],
+        retry_expires: bool,
+    ) -> None:
+        session = tmp_path / "session.json"
+        session.touch()
+        calls = []
+
+        def download(**kwargs: object) -> None:
+            assert kwargs["session_file"] == session
+            assert kwargs["interactive_relogin"] is False
+            calls.append(kwargs["label"])
+            if "login" not in calls or retry_expires:
+                raise common.SessionError("expired")
+
+        def login(path: Path) -> None:
+            assert path == session
+            calls.append("login")
+
+        monkeypatch.setattr(common, "download_confirmations", download)
+        monkeypatch.setattr(etrade_login, "login", login)
+        day = date(2025, 5, 15)
+        confirmations.download_missing(
+            {EventType.VEST: {day}, EventType.BUY: {day}}, tmp_path, session_file=session
+        )
+        assert calls[0] == calls[2]
+        assert calls.count("login") == 1
+        assert len(calls) == (3 if retry_expires else 4)
+        assert ("cites the workbook rows instead" in capsys.readouterr().out) is retry_expires

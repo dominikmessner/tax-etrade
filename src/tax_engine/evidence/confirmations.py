@@ -18,6 +18,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from pathlib import Path
 
 import pdfplumber
@@ -219,22 +220,34 @@ def download_missing(
 
     The PDFs are optional evidence, so any failure, including a browser or
     network error, is reported and the bundle cites the workbook rows instead.
+    With an explicit session path, renew an expired session at most once.
     """
     from ..integrations.etrade.common import DownloadError, SessionError, download_confirmations
+    from ..integrations.etrade.login import login
 
+    reauthenticated = False
     for event_type, dates in missing.items():
         kind = KINDS[event_type]
         print(f"\nDownloading {kind.label} confirmations for {len(dates)} date(s)...")
+        download = partial(
+            download_confirmations,
+            benefit_type=kind.benefit_type,
+            output_dir=input_dir / kind.folder,
+            filename_prefix=kind.filename_prefix,
+            label=kind.label,
+            dates=with_lag(dates),
+            session_file=session_file,
+            interactive_relogin=session_file is None,
+        )
         try:
-            download_confirmations(
-                benefit_type=kind.benefit_type,
-                output_dir=input_dir / kind.folder,
-                filename_prefix=kind.filename_prefix,
-                label=kind.label,
-                dates=with_lag(dates),
-                session_file=session_file,
-                interactive_relogin=session_file is None,
-            )
+            try:
+                download()
+            except SessionError:
+                if session_file is None or reauthenticated:
+                    raise
+                reauthenticated = True
+                login(session_file)
+                download()
         except SessionError as e:
             print(f"  {e}\n  The bundle cites the workbook rows instead.")
             return  # every further step would need the same login
