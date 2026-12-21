@@ -179,6 +179,16 @@ def test_preview_rejects_unreadable_options_confirmation(tmp_path: Path) -> None
         assert "bad.pdf" in failure["message"]
 
 
+def test_manifest_pdf_matching_agrees_with_loaders(tmp_path: Path) -> None:
+    options = tmp_path / "options"
+    options.mkdir()
+    for name in ("lower.pdf", "upper.PDF"):
+        (options / name).touch()
+    assert set(inspect_inputs(tmp_path).recognized) == {
+        path.relative_to(tmp_path) for path in options.glob("*.pdf")
+    }
+
+
 def test_manifest_only_includes_supported_files(tmp_path: Path) -> None:
     root = tmp_path / "input"
     (root / "orders").mkdir(parents=True)

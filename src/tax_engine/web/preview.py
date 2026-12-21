@@ -1,5 +1,6 @@
 from contextlib import redirect_stdout
 from dataclasses import dataclass
+from fnmatch import fnmatch
 from os import devnull
 from pathlib import Path
 from shutil import copyfile
@@ -23,7 +24,8 @@ class Manifest:
 
 def is_recognized(path: Path) -> bool:
     return path in (ESPP_FILE, ORDERS_FILE) or (
-        path.parent in (ESPP_CONFIRMATIONS_DIR, OPTIONS_DIR, RSU_DIR) and path.suffix == ".pdf"
+        path.parent in (ESPP_CONFIRMATIONS_DIR, OPTIONS_DIR, RSU_DIR)
+        and fnmatch(path.name, "*.pdf")
     )
 
 
