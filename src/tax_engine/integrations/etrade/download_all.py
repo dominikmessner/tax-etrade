@@ -15,6 +15,7 @@ remaining steps still run.
 
 import sys
 from collections.abc import Callable
+from pathlib import Path
 
 from ...loaders import DEFAULT_INPUT_DIR, ESPP_FILE, has_rsu_sheet
 from .download_espp import download_benefit_history
@@ -24,16 +25,20 @@ from .download_rsu import download_rsu_confirmations
 from .login import login
 
 
+def needs_rsu_fallback(input_dir: Path) -> bool:
+    return not has_rsu_sheet(input_dir / ESPP_FILE)
+
+
 def download_rsu_if_not_in_workbook() -> None:
     """Fetch the RSU confirmations if the Benefit History cannot supply the releases."""
-    if has_rsu_sheet(DEFAULT_INPUT_DIR / ESPP_FILE):
+    if not needs_rsu_fallback(DEFAULT_INPUT_DIR):
         print("RSU releases are in the Benefit History workbook; PDFs not needed.")
         return
     print("The Benefit History has no Restricted Stock sheet; downloading RSU confirmations.")
     download_rsu_confirmations()
 
 
-DOWNLOAD_STEPS: list[tuple[str, Callable[[], None]]] = [
+DOWNLOAD_STEPS: list[tuple[str, Callable[[], object]]] = [
     ("Download ESPP History", download_benefit_history),
     ("Download RSU Confirmations (if needed)", download_rsu_if_not_in_workbook),
     ("Download Orders History", download_orders),

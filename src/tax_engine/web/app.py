@@ -4,11 +4,17 @@ import re
 import secrets
 import time
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, redirect_stdout
 from dataclasses import dataclass, field
 from datetime import date
+from functools import partial
+from os import devnull
 from pathlib import Path
-from typing import Literal
+from shutil import rmtree
+from tempfile import TemporaryDirectory
+from threading import Event
+from typing import Literal, TypeVar
+from urllib.parse import unquote
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
@@ -17,18 +23,29 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, StrictInt
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from ..integrations.etrade.common import (
+    SESSION_FILE,
+    DownloadCancelled,
+    SessionError,
+    stockplan_account,
+)
+from ..integrations.etrade.login import login
 from ..models import InputDataError
 from ..workflow import NoYearData, RateResolutionError
-from .preview import Manifest, build_preview, inspect_inputs
+from .imports import STEPS, download_step, safe_filename, stage_file
+from .preview import MAX_FILE_SIZE, Manifest, build_preview, inspect_inputs
 
 SESSION_SECONDS = 60 * 60
 IDLE_SECONDS = 20 * 60
 DEMO_YEAR = 2021
-Source = Literal["demo", "existing"]
+Source = Literal["demo", "existing", "manual", "etrade"]
 AVAILABLE = {
     "scanning": (),
     "import": ("preview", "discard"),
     "working": (),
+    "uploading": (),
+    "login": ("cancel",),
+    "downloading": ("cancel",),
     "failed": ("retry", "discard"),
     "review": ("confirm", "back_to_import", "discard"),
     "results": ("review", "discard"),
@@ -45,7 +62,29 @@ class RunStart(BaseModel):
 
 
 class Action(BaseModel):
-    action: Literal["preview", "retry", "confirm", "review", "back_to_import", "discard"]
+    action: Literal[
+        "preview",
+        "retry",
+        "confirm",
+        "review",
+        "back_to_import",
+        "discard",
+        "login",
+        "use_saved",
+        "cancel",
+    ]
+
+
+class Forget(BaseModel):
+    confirm: Literal[True]
+
+
+T = TypeVar("T")
+
+
+def quiet_call(operation: Callable[[], T]) -> T:
+    with open(devnull, "w") as quiet, redirect_stdout(quiet):
+        return operation()
 
 
 @dataclass
@@ -58,12 +97,34 @@ class Run:
     failed_stage: str = ""
     error: dict[str, str] | None = None
     report: dict[str, object] | None = None
+    staging: TemporaryDirectory[str] | None = None
+    cancel: Event = field(default_factory=Event)
+    progress: dict[str, dict[str, str | int | None]] = field(default_factory=dict)
+    broker_account: str | None = None
+    broker_ready: bool = False
+    needs_login: bool = False
+    saved_session: bool = False
+    upload_count: int = 0
+    uploaded_bytes: int = 0
+
+    def inbox(self, fallback: Path) -> Path:
+        return Path(self.staging.name) / "input" if self.staging else fallback
+
+    def reset_broker_progress(self) -> None:
+        self.progress = {step: {"state": "pending", "done": None, "total": None} for step in STEPS}
+        self.manifest = Manifest((), ())
+        self.report = None
+        self.broker_ready = False
 
     def actions(self) -> tuple[str, ...]:
         if self.status == "import" and self.report is not None:
             return ("review", "discard")
         if self.status == "results" and self.report and self.report.get("fx_pending"):
             return ("preview", *AVAILABLE["results"])
+        if self.status == "import" and self.source == "etrade" and not self.broker_ready:
+            return ("login", "discard") if self.needs_login else ("login", "use_saved", "discard")
+        if self.status == "import" and self.source == "manual" and not self.manifest.recognized:
+            return ("discard",)
         return AVAILABLE[self.status]
 
     def snapshot(self) -> dict[str, object]:
@@ -78,6 +139,8 @@ class Run:
                 {"file": p.as_posix(), "reason": reason} for p, reason in self.manifest.ignored
             ],
             "error": self.error,
+            "progress": [{"step": STEPS[k], **v} for k, v in self.progress.items()],
+            "saved_session": self.saved_session,
         }
 
 
@@ -191,9 +254,17 @@ def create_app(
     run: Run | None = None
     job: asyncio.Task[None] | None = None
     quitting = False
+    session_file = input_dir / SESSION_FILE.name
+
+    def saved_session() -> bool:
+        return (
+            not input_dir.is_symlink() and not session_file.is_symlink() and session_file.is_file()
+        )
 
     def busy() -> bool:
-        return job is not None and not job.done()
+        return (job is not None and not job.done()) or (
+            run is not None and run.status == "uploading"
+        )
 
     def quit_app() -> None:
         nonlocal quitting
@@ -215,8 +286,12 @@ def create_app(
         finally:
             monitor.cancel()
             await asyncio.gather(monitor, return_exceptions=True)
+            if run is not None:
+                run.cancel.set()
             if job is not None:
                 await job
+            if run is not None and run.staging is not None:
+                run.staging.cleanup()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(LocalAccess, host=host, auth=session, cookie=cookie)
@@ -266,13 +341,76 @@ def create_app(
             "default_year": current_year - 1,
             "current_year": current_year,
             "run": run.snapshot() if run is not None else None,
+            "saved_session": saved_session(),
         }
+
+    async def broker_work(current: Run, stage: str) -> None:
+        def checkpoint() -> None:
+            if current.cancel.is_set():
+                raise DownloadCancelled
+
+        if input_dir.is_symlink() or session_file.is_symlink():
+            raise SessionError("Saved-session path is not available.")
+        if stage == "login":
+            await asyncio.to_thread(quiet_call, lambda: login(session_file, checkpoint=checkpoint))
+        elif not saved_session():
+            raise SessionError("No saved session.")
+        checkpoint()
+        current.saved_session = saved_session()
+        current.needs_login = False
+        current.status = "downloading"
+        inbox = current.inbox(input_dir)
+        account = await asyncio.to_thread(quiet_call, partial(stockplan_account, session_file))
+        checkpoint()
+        if current.broker_account is not None and current.broker_account != account:
+            if current.staging is not None and inbox.exists():
+                await asyncio.to_thread(rmtree, inbox)
+            current.reset_broker_progress()
+        current.broker_account = account
+        loop = asyncio.get_running_loop()
+        for step, entry in current.progress.items():
+            if entry["state"] in {"complete", "skipped"}:
+                continue
+            checkpoint()
+            entry["state"] = "running"
+
+            def update(entry: dict[str, str | int | None], done: int, total: int) -> None:
+                entry.update(done=done, total=total)
+
+            def progress(done: int, total: int, entry: dict[str, str | int | None] = entry) -> None:
+                loop.call_soon_threadsafe(update, entry, done, total)
+                checkpoint()
+
+            try:
+                count = await asyncio.to_thread(
+                    quiet_call,
+                    partial(
+                        download_step, step, inbox, session_file, progress, input_dir=input_dir
+                    ),
+                )
+            except DownloadCancelled:
+                entry["state"] = "paused"
+                raise
+            except SessionError:
+                entry["state"] = "paused"
+                raise
+            except Exception:
+                entry["state"] = "failed"
+                raise
+            entry.update(state="skipped" if count is None else "complete", done=count, total=count)
+
+        checkpoint()
+        current.manifest = await asyncio.to_thread(inspect_inputs, inbox)
+        current.broker_ready = True
+        current.status = "import"
 
     async def work(current: Run, stage: str) -> None:
         try:
             if stage == "scan":
                 current.manifest = await asyncio.to_thread(inspect_inputs, input_dir)
                 current.status = "import"
+            elif stage in {"login", "download"}:
+                await broker_work(current, stage)
             else:
                 if stage == "preview_retry" and current.source == "existing":
                     current.manifest = await asyncio.to_thread(inspect_inputs, input_dir)
@@ -280,21 +418,41 @@ def create_app(
                     build_preview,
                     current.year,
                     current.source == "demo",
-                    input_dir,
+                    current.inbox(input_dir),
                     current.manifest,
                 )
                 current.status = "review"
+        except DownloadCancelled:
+            current.status = "import"
+            current.error = error("import_paused", "Import stopped. Completed downloads were kept.")
+        except SessionError:
+            current.status = "import"
+            current.needs_login = True
+            current.error = error(
+                "sign_in_required",
+                "Sign-in did not finish or the session expired. Sign in again or try manual import.",
+            )
         except Exception as exc:
             current.failed_stage = stage
-            current.error = failure(exc)
+            current.error = (
+                error(
+                    "download_failed",
+                    "A broker download failed. Retry to continue from the failed step.",
+                )
+                if stage in {"login", "download"}
+                else failure(exc)
+            )
             current.status = "failed"
         finally:
             session.last_used = time.monotonic()
 
     def start_work(current: Run, stage: str) -> None:
         nonlocal job
-        current.status = "scanning" if stage == "scan" else "working"
+        current.status = {"scan": "scanning", "login": "login", "download": "downloading"}.get(
+            stage, "working"
+        )
         current.error = None
+        current.cancel.clear()
         job = asyncio.create_task(work(current, stage))
 
     @app.post("/api/runs", status_code=201)
@@ -318,6 +476,12 @@ def create_app(
                 ),
             )
         run = Run(data.source, year)
+        if data.source in {"manual", "etrade"}:
+            run.staging = TemporaryDirectory(prefix="tax-ui-import-")
+        if data.source == "etrade":
+            run.reset_broker_progress()
+            run.saved_session = saved_session()
+            run.needs_login = not run.saved_session
         if data.source == "existing":
             start_work(run, "scan")
         return run.snapshot()
@@ -331,6 +495,55 @@ def create_app(
     async def snapshot(run_id: str) -> dict[str, object]:
         return find_run(run_id).snapshot()
 
+    @app.post("/api/runs/{run_id}/files")
+    async def upload_file(run_id: str, request: Request) -> dict[str, object]:
+        current = find_run(run_id)
+        if current.source != "manual" or current.status != "import" or current.report is not None:
+            raise HTTPException(409, error("invalid_action", "Start a manual import first."))
+        filename = unquote(request.headers.get("x-tax-filename", ""))
+        if not safe_filename(filename):
+            raise HTTPException(
+                422, error("invalid_filename", "Choose a file with a supported name.")
+            )
+        if current.upload_count >= 50:
+            raise HTTPException(413, error("upload_limit", "A run can upload up to 50 files."))
+        inbox = current.inbox(input_dir)
+        temp = inbox.parent / "upload"
+        current.status = "uploading"
+        received = 0
+        current.upload_count += 1
+        try:
+            with temp.open("wb") as stream:
+                async for chunk in request.stream():
+                    received += len(chunk)
+                    if (
+                        received > MAX_FILE_SIZE
+                        or current.uploaded_bytes + received > 512 * 1024**2
+                    ):
+                        raise HTTPException(
+                            413,
+                            error(
+                                "upload_limit",
+                                "Uploads are limited to 100 MiB per file and 512 MiB per run.",
+                            ),
+                        )
+                    await asyncio.to_thread(stream.write, chunk)
+            destination, reason = await asyncio.to_thread(stage_file, temp, inbox, filename)
+            if destination is None:
+                current.manifest = Manifest(
+                    current.manifest.recognized,
+                    (*current.manifest.ignored, (Path(filename), reason)),
+                )
+            else:
+                current.manifest = Manifest(
+                    (*current.manifest.recognized, destination), current.manifest.ignored
+                )
+                current.uploaded_bytes += received
+        finally:
+            temp.unlink(missing_ok=True)
+            current.status = "import"
+        return current.snapshot()
+
     @app.post("/api/runs/{run_id}/actions")
     async def action(run_id: str, data: Action) -> dict[str, object] | None:
         nonlocal run
@@ -338,8 +551,16 @@ def create_app(
         if data.action not in current.actions():
             raise HTTPException(409, error("invalid_action", "That action is not available yet."))
         if data.action == "discard":
+            current.status = "uploading"
+            if current.staging is not None:
+                await asyncio.to_thread(current.staging.cleanup)
             run = None
             return None
+        if data.action == "cancel":
+            current.cancel.set()
+            return current.snapshot()
+        if data.action in {"login", "use_saved"}:
+            start_work(current, "login" if data.action == "login" else "download")
         if data.action in {"preview", "retry"}:
             stage = "preview" if data.action == "preview" else current.failed_stage
             if stage == "preview" and (data.action == "retry" or current.status == "results"):
@@ -351,9 +572,20 @@ def create_app(
             current.status = "results"
         elif data.action == "back_to_import":
             current.status = "import"
-        else:
+        elif data.action == "review":
             current.status = "review"
         return current.snapshot()
+
+    @app.delete("/api/session/etrade", status_code=204)
+    async def forget(_: Forget) -> Response:
+        if busy():
+            raise HTTPException(409, error("run_busy", "Wait for the active work to finish."))
+        if saved_session():
+            session_file.unlink()
+        if run is not None and run.source == "etrade":
+            run.needs_login = True
+            run.saved_session = False
+        return Response(status_code=204)
 
     @app.get("/api/runs/{run_id}/events")
     async def events(run_id: str, request: Request) -> StreamingResponse:

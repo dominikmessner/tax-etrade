@@ -22,9 +22,12 @@ from tax_engine.etrade_download_options import main as options_main
 from tax_engine.etrade_download_orders import main as orders_main
 from tax_engine.etrade_download_orders import merge_with_older_orders, orders_from_api
 from tax_engine.etrade_download_rsu import main as rsu_main
+from tax_engine.ingestion.orders import load_orders_from_excel
 from tax_engine.integrations.etrade import common as etrade_common
 from tax_engine.integrations.etrade import download_all
+from tax_engine.integrations.etrade import download_orders as etrade_orders
 from tax_engine.integrations.etrade import login as etrade_login
+from tax_engine.web.imports import download_step
 
 
 @pytest.fixture()
@@ -243,6 +246,16 @@ class TestWaitForRelogin:
             etrade_common.wait_for_relogin(page, "orders", _ready)
         assert page.saved_to is None
 
+    def test_wizard_can_cancel_while_waiting_for_login(self) -> None:
+        page: Any = FakePage(["https://us.etrade.com/etx/pxy/login"])
+        checkpoint = Mock(side_effect=[None, etrade_common.DownloadCancelled()])
+
+        with pytest.raises(etrade_common.DownloadCancelled):
+            etrade_common.wait_for_login(page, "benefitHistory", _ready, 60, checkpoint=checkpoint)
+
+        assert checkpoint.call_count == 2
+        assert page.saved_to is None
+
 
 def _order(
     trade_id: int,
@@ -412,6 +425,116 @@ class TestConfirmationFiles:
         assert etrade_common.parse_api_date(raw) == expected
 
 
+@pytest.mark.parametrize("listing", [{"list": [], "count": 0}, {"count": 0}])
+def test_wizard_orders_step_accepts_explicitly_empty_history(tmp_path: Path, listing: dict) -> None:
+    with (
+        patch.object(etrade_orders, "stockplan_page"),
+        patch.object(
+            etrade_orders,
+            "fetch_history",
+            return_value=(
+                date(2025, 1, 1),
+                {},
+                {
+                    "pse": listing,
+                },
+            ),
+        ),
+    ):
+        assert download_step("orders", tmp_path, tmp_path / "session.json", lambda *_: None) == 0
+        with pytest.raises(DownloadError, match="no executed orders"):
+            etrade_orders.download_orders(tmp_path / "orders.xlsx")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_wizard_orders_step_rejects_missing_history(tmp_path: Path) -> None:
+    with (
+        patch.object(etrade_orders, "stockplan_page"),
+        patch.object(etrade_orders, "fetch_history", return_value=(date(2025, 1, 1), {}, {})),
+        pytest.raises(DownloadError, match="no executed orders"),
+    ):
+        download_step("orders", tmp_path, tmp_path / "session.json", lambda *_: None)
+
+
+@pytest.mark.parametrize("has_new_orders", [True, False])
+def test_wizard_orders_step_preserves_only_archive_rows_outside_download_window(
+    tmp_path: Path, has_new_orders: bool
+) -> None:
+    input_dir = tmp_path / "personal"
+    archive = input_dir / "orders" / "orders.xlsx"
+    archive.parent.mkdir(parents=True)
+    pd.DataFrame({"Order Date": ["08/01/2023", "unreadable", "01/01/2024"]}).to_excel(
+        archive, index=False
+    )
+    original = archive.read_bytes()
+    inbox = tmp_path / "staging"
+    new = _order(1, [("20250105093000", "77.0", "45.49")], created="01/05/2025 04:23:14")
+    records = [new] if has_new_orders else []
+    with (
+        patch.object(etrade_orders, "stockplan_page"),
+        patch.object(
+            etrade_orders,
+            "fetch_history",
+            return_value=(date(2024, 1, 1), {}, {"pse": {"list": records, "count": len(records)}}),
+        ),
+    ):
+        assert download_step(
+            "orders", inbox, tmp_path / "session.json", lambda *_: None, input_dir=input_dir
+        ) == len(records)
+    staged = pd.read_excel(inbox / "orders" / "orders.xlsx")
+    assert list(staged["Order Date"]) == ["08/01/2023", "unreadable"] + (
+        ["01/05/2025"] if has_new_orders else []
+    )
+    assert archive.read_bytes() == original
+
+
+def test_wizard_does_not_keep_an_iso_dated_archive_sale_inside_download_window(
+    tmp_path: Path,
+) -> None:
+    archive = tmp_path / "personal" / "orders" / "orders.xlsx"
+    archive.parent.mkdir(parents=True)
+    new = _order(1, [("20250105093000", "77.0", "45.49")], created="01/05/2025 04:23:14")
+    rows = orders_from_api([new])
+    rows[0].update({"Order Date": "2025-01-05", "Execution Date": "2025-01-05"})
+    pd.DataFrame(rows).to_excel(archive, index=False)
+    assert [sale.event_date for sale in load_orders_from_excel(archive)] == [date(2025, 1, 5)]
+
+    inbox = tmp_path / "staging"
+    with (
+        patch.object(etrade_orders, "stockplan_page"),
+        patch.object(
+            etrade_orders,
+            "fetch_history",
+            return_value=(date(2024, 1, 1), {}, {"pse": {"list": [new], "count": 1}}),
+        ),
+    ):
+        download_step(
+            "orders",
+            inbox,
+            tmp_path / "session.json",
+            lambda *_: None,
+            input_dir=archive.parents[1],
+        )
+
+    sales = load_orders_from_excel(inbox / "orders" / "orders.xlsx")
+    assert [sale.event_date for sale in sales] == [date(2025, 1, 5)]
+
+
+def test_stockplan_account_is_available_with_no_confirmations(tmp_path: Path) -> None:
+    session = tmp_path / "session.json"
+    with (
+        patch.object(etrade_common, "stockplan_page") as browser,
+        patch.object(
+            etrade_common,
+            "fetch_history",
+            return_value=(date(2025, 1, 1), {"encryptedEmployeeId": "account-a"}, {}),
+        ) as history,
+    ):
+        assert etrade_common.stockplan_account(session) == "account-a"
+    assert browser.call_args.kwargs["session_file"] == session
+    assert history.call_args.kwargs["api_path"] == etrade_common.CONFIRMATIONS_API
+
+
 def _two_confirmations() -> tuple[date, dict[str, str], dict[str, Any]]:
     """What fetch_history returns for two RSU confirmations on 2025-05-15."""
     data = {
@@ -535,7 +658,7 @@ class TestLogin:
         monkeypatch.setattr(
             etrade_login,
             "wait_for_login",
-            lambda page, _section, _ready, _timeout: page.logs_in,
+            lambda page, _section, _ready, _timeout, *, checkpoint=None: page.logs_in,
         )
         return path
 

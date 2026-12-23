@@ -2,17 +2,21 @@ import re
 import time
 from datetime import date
 from decimal import Decimal
+from io import BytesIO
 from pathlib import Path
 from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
+from openpyxl import Workbook
 
 from tax_engine.cli_main import main as cli_main
 from tax_engine.demo_inputs import create_demo_inputs, demo_rates
 from tax_engine.integrations.ecb_rates import ECBRateFetcher, RateQuotes
+from tax_engine.integrations.etrade.common import SessionError
 from tax_engine.models import EventType, StockEvent
 from tax_engine.web import app as web
+from tax_engine.web import imports as web_imports
 from tax_engine.web.preview import MAX_FILE_SIZE, _row_warnings, inspect_inputs
 from tax_engine.workflow import load_inputs
 
@@ -161,6 +165,25 @@ def test_wizard_accepts_current_year_but_not_a_future_year(tmp_path: Path) -> No
         assert response.json()["year"] == year
 
 
+def test_manual_upload_rejects_renamed_duplicate_rsu_pdf(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(web_imports, "classify_pdf", lambda _, name: Path("rsu") / name)
+    with client(tmp_path) as api:
+        authorize(api)
+        run = start(api, "manual")
+        url = f"/api/runs/{run['id']}/files"
+        for name in ("first.pdf", "copy.pdf", "different.pdf"):
+            uploaded = api.post(
+                url,
+                content=b"different bytes" if name == "different.pdf" else b"same PDF bytes",
+                headers={**HEADERS, "X-Tax-Filename": name},
+            )
+            assert uploaded.status_code == 200
+        assert uploaded.json()["recognized"] == ["rsu/first.pdf", "rsu/different.pdf"]
+        assert uploaded.json()["ignored"] == [
+            {"file": "copy.pdf", "reason": "An identical RSU confirmation is already staged."}
+        ]
+
+
 def test_retry_refreshes_existing_inputs(tmp_path: Path, monkeypatch) -> None:
     from types import SimpleNamespace
 
@@ -242,6 +265,165 @@ def test_manifest_only_includes_supported_files(tmp_path: Path) -> None:
     assert "not a supported" in ignored["etrade_session.json"].lower()
     assert "symbolic links" in ignored["options/linked.pdf"].lower()
     assert "100 MiB" in ignored["options/large.pdf"]
+
+
+def test_manual_upload_sniffs_workbook_and_never_reads_existing_input(tmp_path, monkeypatch):
+    book = Workbook()
+    book.active.append(["Execution Date", "Sold Qty.", "Execution Price"])
+    contents = BytesIO()
+    book.save(contents)
+    captured = []
+
+    def preview(year, demo, root, manifest):
+        captured.append(root)
+        assert root != tmp_path / "input"
+        assert tuple(path.as_posix() for path in manifest.recognized) == ("orders/orders.xlsx",)
+        assert (root / "orders/orders.xlsx").read_bytes() == contents.getvalue()
+        return {"gains": "0"}
+
+    monkeypatch.setattr(web, "build_preview", preview)
+    with client(tmp_path) as api:
+        authorize(api)
+        run = start(api, "manual")
+        url = f"/api/runs/{run['id']}"
+
+        def upload(name, body):
+            return api.post(
+                url + "/files", content=body, headers={**HEADERS, "X-Tax-Filename": name}
+            )
+
+        assert upload("..%2Forders.xlsx", b"").status_code == 422
+        assert (
+            upload("etrade_session.json", b"{}").json()["ignored"][0]["file"]
+            == "etrade_session.json"
+        )
+        assert upload("benefit-history.xlsx", contents.getvalue()).json()["recognized"] == [
+            "orders/orders.xlsx"
+        ]
+        assert (
+            "already staged"
+            in upload("renamed.xlsx", contents.getvalue()).json()["ignored"][1]["reason"]
+        )
+        assert act(api, url, "preview").status_code == 200
+        wait_for(api, url, "review")
+        assert api.get(url + "/report").json()["gains"] == "0"
+        assert act(api, url, "discard").status_code == 200
+    assert not captured[0].exists()
+    assert not (tmp_path / "input").exists()
+
+
+def test_etrade_expiry_login_resume_cancel_and_forget(tmp_path, monkeypatch):
+    saved = tmp_path / "input" / "etrade_session.json"
+    saved.parent.mkdir()
+    saved.write_text("{}")
+    started = Event()
+    continue_download = Event()
+    calls = []
+
+    def login(session, *, checkpoint):
+        checkpoint()
+        assert session == saved
+        calls.append("login")
+
+    def download(step, inbox, session, progress, *, input_dir):
+        assert inbox != saved.parent
+        assert session == saved
+        assert input_dir == saved.parent
+        calls.append(step)
+        if step == "orders" and calls.count("orders") == 1:
+            raise SessionError("expired")
+        if step == "options" and calls.count("options") == 1:
+            started.set()
+            assert continue_download.wait(5)
+            progress(1, 3)
+        return None if step == "rsu" else 3
+
+    monkeypatch.setattr(web, "stockplan_account", lambda _: "account-a")
+    monkeypatch.setattr(web, "login", login)
+    monkeypatch.setattr(web, "download_step", download)
+    with client(tmp_path) as api:
+        authorize(api)
+        run = start(api, "etrade")
+        url = f"/api/runs/{run['id']}"
+        assert "use_saved" in run["actions"]
+        assert act(api, url, "use_saved").status_code == 200
+        state = wait_for(api, url, "import")
+        assert state["error"]["code"] == "sign_in_required"
+        assert "use_saved" not in state["actions"]
+        assert state["progress"][0]["state"] == "complete"
+        try:
+            assert act(api, url, "login").json()["status"] == "login"
+            assert started.wait(5)
+            assert api.get("/api/wizard").json()["run"]["status"] == "downloading"
+            assert act(api, url, "login").status_code == 409
+            assert act(api, url, "cancel").status_code == 200
+        finally:
+            continue_download.set()
+        assert wait_for(api, url, "import")["error"]["code"] == "import_paused"
+        assert act(api, url, "use_saved").status_code == 200
+        state = wait_for(api, url, "import")
+        assert state["progress"][-1]["state"] == "skipped"
+        assert calls == ["benefit", "orders", "login", "orders", "options", "options", "rsu"]
+        assert (
+            api.request(
+                "DELETE", "/api/session/etrade", headers=HEADERS, json={"confirm": True}
+            ).status_code
+            == 204
+        )
+        assert not saved.exists()
+
+
+def test_etrade_switching_accounts_restarts_without_prior_downloads(tmp_path, monkeypatch):
+    saved = tmp_path / "input" / "etrade_session.json"
+    saved.parent.mkdir()
+    saved.write_text("{}")
+    account = "account-a"
+    calls = []
+
+    def login(session, *, checkpoint):
+        nonlocal account
+        checkpoint()
+        account = "account-b"
+
+    def download(step, inbox, session, progress, *, input_dir):
+        calls.append((account, step))
+        if account == "account-a":
+            inbox.mkdir(exist_ok=True)
+            (inbox / f"{step}.part").touch()
+            if step == "options":
+                raise SessionError("expired")
+        else:
+            assert not inbox.exists()
+        return 1
+
+    monkeypatch.setattr(web, "stockplan_account", lambda _: account)
+    monkeypatch.setattr(web, "login", login)
+    monkeypatch.setattr(web, "download_step", download)
+    with client(tmp_path) as api:
+        authorize(api)
+        run = start(api, "etrade")
+        url = f"/api/runs/{run['id']}"
+        assert act(api, url, "use_saved").status_code == 200
+        state = wait_for(api, url, "import")
+        assert state["error"]["code"] == "sign_in_required"
+        assert [step["state"] for step in state["progress"]] == [
+            "complete",
+            "complete",
+            "paused",
+            "pending",
+        ]
+        assert act(api, url, "login").status_code == 200
+        state = wait_for(api, url, "import")
+        assert state["error"] is None
+        assert calls == [
+            ("account-a", "benefit"),
+            ("account-a", "orders"),
+            ("account-a", "options"),
+            ("account-b", "benefit"),
+            ("account-b", "orders"),
+            ("account-b", "options"),
+            ("account-b", "rsu"),
+        ]
 
 
 @pytest.mark.e2e
