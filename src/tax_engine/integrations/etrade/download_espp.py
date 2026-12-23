@@ -20,9 +20,13 @@ def backup_existing_file(file_path: Path) -> None:
         shutil.move(str(file_path), str(backup_path))
 
 
-def download_benefit_history() -> None:
+def download_benefit_history(
+    target: Path = DOWNLOAD_DIR / TARGET_FILENAME, *, session_file: Path | None = None
+) -> None:
     with stockplan_page(
-        "benefitHistory", ready=lambda p: p.get_by_role("button", name="Download")
+        "benefitHistory",
+        ready=lambda p: p.get_by_role("button", name="Download"),
+        **({"session_file": session_file} if session_file is not None else {}),
     ) as page:
         print("Downloading Benefit History...")
         try:
@@ -32,11 +36,15 @@ def download_benefit_history() -> None:
             download = download_info.value
             print(f"Download started: {download.suggested_filename}")
 
-            DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-            target_path = DOWNLOAD_DIR / TARGET_FILENAME
-            backup_existing_file(target_path)
-            download.save_as(target_path)
-            print(f"Successfully saved to {target_path}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            pending = target.with_suffix(".part")
+            try:
+                download.save_as(pending)
+                backup_existing_file(target)
+                pending.replace(target)
+            finally:
+                pending.unlink(missing_ok=True)
+            print(f"Successfully saved to {target}")
         except Exception as e:
             raise DownloadError(f"Benefit History download failed: {e}") from e
 

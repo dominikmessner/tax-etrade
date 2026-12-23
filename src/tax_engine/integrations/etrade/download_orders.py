@@ -15,6 +15,7 @@ from typing import Any
 import pandas as pd
 from playwright.sync_api import Locator, Page
 
+from ...ingestion.orders import parse_order_date
 from .common import DownloadError, fetch_history, run_download, stockplan_page
 
 OUTPUT_DIR = Path("input/orders")
@@ -154,14 +155,14 @@ def merge_with_older_orders(new: pd.DataFrame, existing_file: Path, start: date)
     existing = pd.read_excel(existing_file)
     if "Order Date" not in existing.columns:
         return new
-    order_dates = pd.to_datetime(existing["Order Date"], format="%m/%d/%Y", errors="coerce")
+    order_dates = existing["Order Date"].map(parse_order_date)
     unreadable = order_dates.isna()
     if unreadable.any():
         print(
             f"  WARNING: {int(unreadable.sum())} row(s) in {existing_file} have an unreadable "
             "Order Date and are kept as they are; check them for duplicates."
         )
-    older = existing[unreadable | (order_dates < pd.Timestamp(start))]
+    older = existing[unreadable | (order_dates < start)]
     if older.empty:
         return new
     print(f"Keeping {len(older)} order(s) from before {start:%m/%d/%Y} already in {existing_file}.")
@@ -172,33 +173,58 @@ def _ready(page: Page) -> Locator:
     return page.locator(YEAR_FILTER_SELECTOR)
 
 
-def download_orders() -> None:
-    with stockplan_page("orders", ready=_ready) as page:
+def download_orders(
+    target: Path = OUTPUT_FILE,
+    *,
+    session_file: Path | None = None,
+    allow_empty: bool = False,
+    archive: Path | None = None,
+) -> int:
+    with stockplan_page(
+        "orders",
+        ready=_ready,
+        **({"session_file": session_file} if session_file is not None else {}),
+    ) as page:
         start, _, data = fetch_history(
             page, api_path=ORDERS_API, year_dropdown=page.locator(YEAR_FILTER_SELECTOR)
         )
 
     listing = data.get("pse") or {}
-    records = listing.get("list") or []
+    raw_records = listing.get("list")
+    records = raw_records or []
     expected = listing.get("count")
     if expected is not None and str(expected).isdigit() and int(expected) != len(records):
         raise DownloadError(
             f"E-Trade reports {expected} orders but sent {len(records)}; "
-            f"{OUTPUT_FILE} was left unchanged."
+            f"{target} was left unchanged."
         )
     print(f"E-Trade returned {len(records)} order(s) since {start:%m/%d/%Y}.")
 
     rows = orders_from_api(records)
-    if not rows:
+    if not rows and not (
+        allow_empty
+        and not listing.get("hasError")
+        and (isinstance(raw_records, list) or (raw_records is None and str(expected) == "0"))
+    ):
         raise DownloadError(
             f"E-Trade returned no executed orders since {start:%m/%d/%Y}; "
-            f"{OUTPUT_FILE} was left unchanged."
+            f"{target} was left unchanged."
         )
+    if not rows and archive is None:
+        return 0
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    merged = merge_with_older_orders(pd.DataFrame(rows), OUTPUT_FILE, start)
-    merged.to_excel(OUTPUT_FILE, index=False)
-    print(f"Saved {len(rows)} order(s) to {OUTPUT_FILE}")
+    merged = merge_with_older_orders(pd.DataFrame(rows), archive or target, start)
+    if merged.empty:
+        return 0
+    target.parent.mkdir(parents=True, exist_ok=True)
+    pending = target.with_suffix(".part.xlsx")
+    try:
+        merged.to_excel(pending, index=False)
+        pending.replace(target)
+    finally:
+        pending.unlink(missing_ok=True)
+    print(f"Saved {len(rows)} order(s) to {target}")
+    return len(rows)
 
 
 def main() -> int:

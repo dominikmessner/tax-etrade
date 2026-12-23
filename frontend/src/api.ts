@@ -1,6 +1,6 @@
-export type Source = "demo" | "existing";
-export type Status = "scanning" | "import" | "working" | "failed" | "review" | "results";
-export type Action = "preview" | "retry" | "confirm" | "review" | "back_to_import" | "discard";
+export type Source = "demo" | "existing" | "manual" | "etrade";
+export type Status = "scanning" | "import" | "working" | "failed" | "review" | "results" | "login" | "downloading" | "uploading";
+export type Action = "preview" | "retry" | "confirm" | "review" | "back_to_import" | "discard" | "login" | "use_saved" | "cancel";
 export type Notice = { code: string; message: string };
 export type Run = {
   id: string;
@@ -11,6 +11,8 @@ export type Run = {
   recognized: string[];
   ignored: { file: string; reason: string }[];
   error: Notice | null;
+  progress?: { step: string; state: string; done: number | null; total: number | null }[];
+  saved_session?: boolean;
 };
 export type Reference = { file: string; sheet: string | null; rows: number[] };
 export type Row = {
@@ -37,18 +39,27 @@ export type Report = {
   earlier: Row[];
   transactions: Row[];
 };
-export type Settings = { demo_year: number; default_year: number; current_year: number; run: Run | null };
+export type Settings = { demo_year: number; default_year: number; current_year: number; run: Run | null; saved_session: boolean };
 
-export async function request<T>(path: string, data?: object): Promise<T> {
-  const response = await fetch(`/api${path}`, data === undefined ? undefined : {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
-  });
+async function readResponse<T>(response: Response): Promise<T> {
   if (!response.ok) {
     if (response.status === 401) throw new Error("Open the wizard again from the tax-ui launcher.");
     const error = await response.json().catch(() => null);
     throw new Error(error?.message ?? "The local wizard could not complete this request.");
   }
   return response.status === 204 ? (undefined as T) : response.json();
+}
+
+export async function request<T>(path: string, data?: object, method = "POST"): Promise<T> {
+  return readResponse<T>(await fetch(`/api${path}`, data === undefined ? undefined : {
+    method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+  }));
+}
+
+export async function upload(id: string, file: File): Promise<Run> {
+  return readResponse<Run>(await fetch(`/api/runs/${id}/files`, {
+    method: "POST", headers: { "X-Tax-Filename": encodeURIComponent(file.name) }, body: file,
+  }));
 }
 
 export async function connect(): Promise<Settings> {

@@ -1,3 +1,4 @@
+from datetime import date
 from pathlib import Path
 
 import pandas as pd
@@ -5,6 +6,10 @@ import pandas as pd
 from ..domain.models import EventType, StockEvent
 from ..domain.models import InputDataError as InputDataError
 from .cells import _clean_number, _is_blank, _parse_date, _parse_decimal, symbol_for
+
+
+def parse_order_date(raw: object) -> date | None:
+    return _parse_date(raw, ("%m/%d/%Y", "%Y-%m-%d"))
 
 
 def load_orders_from_excel(excel_path: Path) -> list[StockEvent]:
@@ -48,7 +53,7 @@ def load_orders_from_excel(excel_path: Path) -> list[StockEvent]:
             print(f"Skipping row #{row_num}: zero quantity")
             continue
 
-        event_date = _parse_date(raw_date, ("%m/%d/%Y", "%Y-%m-%d"))
+        event_date = parse_order_date(raw_date)
         if event_date is None:
             problems.append(f"row {row_num}: unreadable date {raw_date!r}")
             continue

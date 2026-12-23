@@ -42,6 +42,7 @@ PDF_ATTEMPTS = 3
 
 ETRADE_ORIGIN = "https://us.etrade.com"
 CONFIRMATIONS_API = "/webapisp/stockplan/ah/confirmations.json"
+CONFIRMATIONS_SECTION = "stockPlanConfirmations"
 PDF_API = "/webapisp/stockplan/pdf/"
 # The PDF endpoint and the name of its id parameter for each benefit type, as the
 # confirmations page builds the link: release confirmations take a ``cId``,
@@ -67,7 +68,11 @@ class SessionError(DownloadError):
     """The saved E-Trade session is missing, invalid or expired."""
 
 
-def run_download(step: Callable[[], None]) -> int:
+class DownloadCancelled(Exception):
+    pass
+
+
+def run_download(step: Callable[[], object]) -> int:
     """Run a download step as a console command and return its exit code."""
     try:
         step()
@@ -78,7 +83,9 @@ def run_download(step: Callable[[], None]) -> int:
 
 
 @contextmanager
-def stockplan_page(section: str, ready: Callable[[Page], Locator]) -> Iterator[Page]:
+def stockplan_page(
+    section: str, ready: Callable[[Page], Locator], *, session_file: Path | None = None
+) -> Iterator[Page]:
     """
     Open ``STOCKPLAN_BASE_URL + section`` in a visible Chromium using the saved
     session and yield the page once ``ready(page)`` is attached.
@@ -86,14 +93,15 @@ def stockplan_page(section: str, ready: Callable[[Page], Locator]) -> Iterator[P
     Raises SessionError if there is no session or the site bounced us to login.
     The browser is always closed on exit.
     """
-    if not SESSION_FILE.exists():
-        raise SessionError(f"Session file {SESSION_FILE} not found. Please run tax-login first.")
+    session_file = session_file or SESSION_FILE
+    if not session_file.exists():
+        raise SessionError(f"Session file {session_file} not found. Please run tax-login first.")
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=False)
         try:
             try:
-                context = browser.new_context(storage_state=str(SESSION_FILE))
+                context = browser.new_context(storage_state=str(session_file))
             except Exception as e:
                 raise SessionError(f"Error loading session: {e}. Please run tax-login.") from e
 
@@ -113,7 +121,12 @@ def stockplan_page(section: str, ready: Callable[[Page], Locator]) -> Iterator[P
                     "Please run tax-login again."
                 ) from e
 
-            yield page
+            try:
+                yield page
+            except Exception as exc:
+                if not page.is_closed() and is_logged_out(page):
+                    raise SessionError("E-Trade session ended.") from exc
+                raise
         finally:
             browser.close()
 
@@ -144,7 +157,12 @@ def wait_for_relogin(page: Page, section: str, ready: Callable[[Page], Locator])
 
 
 def wait_for_login(
-    page: Page, section: str, ready: Callable[[Page], Locator], timeout_seconds: float
+    page: Page,
+    section: str,
+    ready: Callable[[Page], Locator],
+    timeout_seconds: float,
+    *,
+    checkpoint: Callable[[], None] | None = None,
 ) -> bool:
     """
     Wait until the user has logged in in ``page``, then open ``section`` and wait
@@ -160,6 +178,8 @@ def wait_for_login(
     last_url = ""
     settled_since = time.monotonic()
     while time.monotonic() < deadline:
+        if checkpoint is not None:
+            checkpoint()
         try:
             if ready(page).is_visible():
                 return True
@@ -339,6 +359,31 @@ def fetch_history(
     return start, request_payload(response.request), data
 
 
+def _confirmations_ready(page: Page) -> Locator:
+    return page.locator(BENEFIT_TYPE_SELECTOR)
+
+
+def _employee_id(payload: dict[str, Any]) -> str:
+    employee_id = str(payload.get("encryptedEmployeeId") or "")
+    if not employee_id:
+        raise DownloadError("the confirmations request carries no employee id")
+    return employee_id
+
+
+def stockplan_account(session_file: Path) -> str:
+    """Read the current Stock Plan identity without downloading documents."""
+    with stockplan_page(
+        CONFIRMATIONS_SECTION, ready=_confirmations_ready, session_file=session_file
+    ) as page:
+        _, payload, _ = fetch_history(
+            page,
+            api_path=CONFIRMATIONS_API,
+            year_dropdown=page.locator(YEAR_DROPDOWN_SELECTOR),
+            benefit_type="G",
+        )
+    return _employee_id(payload)
+
+
 class ConfirmationFile(NamedTuple):
     """One entry of E-Trade's confirmations list and the file it is saved as."""
 
@@ -397,6 +442,9 @@ def download_confirmations(
     filename_prefix: str,
     label: str,
     dates: set[date] | None = None,
+    session_file: Path | None = None,
+    interactive_relogin: bool = True,
+    checkpoint: Callable[[int, int], None] | None = None,
 ) -> list[Path]:
     """
     Download the confirmation PDFs of ``benefit_type`` from the Stock Plan
@@ -412,10 +460,8 @@ def download_confirmations(
     Returns the paths of the selected confirmations, all present on disk.
     """
     output_dir.mkdir(parents=True, exist_ok=True)
-    section = "stockPlanConfirmations"
-
-    def ready(p: Page) -> Locator:
-        return p.locator(BENEFIT_TYPE_SELECTOR)
+    section = CONFIRMATIONS_SECTION
+    ready = _confirmations_ready
 
     def list_confirmations(page: Page) -> tuple[str, list[ConfirmationFile]]:
         _, payload, data = fetch_history(
@@ -429,12 +475,13 @@ def download_confirmations(
             raise DownloadError(
                 f"E-Trade could not list {label} confirmations: {listing.get('errorMessage')!r}"
             )
-        employee_id = str(payload.get("encryptedEmployeeId") or "")
-        if not employee_id:
-            raise DownloadError("the confirmations request carries no employee id")
-        return employee_id, confirmation_files(listing.get("confirmations") or [], filename_prefix)
+        return _employee_id(payload), confirmation_files(
+            listing.get("confirmations") or [], filename_prefix
+        )
 
-    with stockplan_page(section, ready=ready) as page:
+    with stockplan_page(
+        section, ready=ready, **({"session_file": session_file} if session_file is not None else {})
+    ) as page:
         employee_id, listed = list_confirmations(page)
         files = listed if dates is None else [f for f in listed if f.day in dates]
         missing = [f for f in files if not (output_dir / f.name).exists()]
@@ -448,6 +495,8 @@ def download_confirmations(
         relogins = 0
         i = 0
         while i < len(missing):
+            if checkpoint is not None:
+                checkpoint(len(files) - len(missing) + i, len(files))
             doc_id, _, name = missing[i]
             try:
                 if i:
@@ -466,6 +515,8 @@ def download_confirmations(
                     print(f"  ERROR: {e}")
                     i += 1
                     continue
+                if not interactive_relogin:
+                    raise SessionError("E-Trade session ended.") from e
                 relogins += 1
                 if relogins > MAX_RELOGINS:
                     raise SessionError(
@@ -476,6 +527,8 @@ def download_confirmations(
                 employee_id, _ = list_confirmations(page)
                 continue  # retry the same file
             i += 1
+        if checkpoint is not None:
+            checkpoint(len(files) - failures, len(files))
 
     stray = unlisted_files(output_dir, filename_prefix, {f.doc_id for f in listed})
     if stray:

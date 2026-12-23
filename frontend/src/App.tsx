@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { connect, request } from "./api";
+import { connect, request, upload } from "./api";
 import type { Action, Reference, Report, Row, Run, Settings, Source } from "./api";
 import { formatDate } from "./dates";
 
@@ -59,7 +59,7 @@ export function App() {
   const [problem, setProblem] = useState("");
   const [pending, setPending] = useState(false);
   const [closed, setClosed] = useState(false);
-  const inProgress = run?.status === "working" || run?.status === "scanning";
+  const inProgress = run ? ["working", "scanning", "login", "downloading", "uploading"].includes(run.status) : false;
   const canReview = run?.status === "review" || run?.status === "results";
   const report = preview?.id === run?.id ? preview?.report : null;
   const runId = run?.id;
@@ -160,12 +160,18 @@ const activeStep = !run ? 0 : run.status === "results" ? 3 : run.status === "rev
           <p className="eyebrow">01 / Tax year</p>
           <h1>Choose a tax year</h1>
           <p>Review the gains and losses for one Austrian tax year and one security. The wizard does not file a return.</p>
-          <form onSubmit={(event) => { event.preventDefault(); start("existing"); }}>
+          <form onSubmit={(event) => {
+            event.preventDefault();
+            const source = ((event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null)?.value as Source;
+            start(source || "existing");
+          }}>
             <label htmlFor="tax-year">Tax year</label>
             <input type="number" id="tax-year" min="1" max={settings.current_year} required value={year}
               onChange={(event) => setYear(event.target.value)} />
             <div className="actions">
-              <button className="primary" type="submit" disabled={pending}>Use existing files</button>
+              <button className="primary" type="submit" value="etrade" disabled={pending}>Start with E-Trade</button>
+              <button type="submit" value="existing" disabled={pending}>Use existing files</button>
+              <button type="submit" value="manual" disabled={pending}>Select files manually</button>
               <button type="button" onClick={() => start("demo")} disabled={pending}>Try the demo</button>
             </div>
           </form>
@@ -175,28 +181,73 @@ const activeStep = !run ? 0 : run.status === "results" ? 3 : run.status === "rev
         </section>}
         {run && activeStep === 1 && <section className="panel">
           <p className="eyebrow">02 / Import</p>
-          <h1>{run.source === "demo" ? "Import demo records" : "Review the files to import"}</h1>
+          <h1>{{ demo: "Import demo records", existing: "Review the files to import",
+            manual: "Select your broker exports", etrade: "Import from E-Trade" }[run.source]}</h1>
           <div aria-live="polite">
             {run.status === "scanning" && <p>Looking for supported exports under the input directory…</p>}
             {run.status === "working" && <p>{run.source === "demo" ? "Creating synthetic broker files and calculating the preview…" : "Loading your files, resolving exchange rates and calculating the preview…"}</p>}
+            {run.status === "login" && <p>Waiting for you to sign in…</p>}
+            {run.status === "uploading" && <p>Checking the selected file…</p>}
+            {run.source === "etrade" && <ul className="files">
+              {run.progress?.map(({ step, state, done, total }) => <li key={step}>
+                <strong>{step}</strong> · {state}{done !== null && total !== null && ` (${done}/${total})`}
+              </li>)}
+            </ul>}
           </div>
           {run.error && <p role="alert" className="message">{run.error.message}</p>}
-          {run.status === "import" && (run.source === "demo"
-            ? <p>Use synthetic Benefit History, sell orders and option confirmations. No network access is needed after setup.</p>
-            : <>
-              <p>Use the workbooks and PDFs already stored in the input directory. No other imports are merged in.</p>
+          {run.source === "etrade" && <aside>
+            <strong>Sign in only in the separate Chromium window</strong>
+            <p>Check its E-Trade address before entering your credentials or MFA. Automated access may be restricted by E-Trade’s terms of use. The wizard requests Benefit History, sell orders, option exercise confirmations and RSU confirmations if the workbook lacks releases.</p>
+            {!inProgress && run.saved_session && <button disabled={pending} onClick={() => {
+              if (!window.confirm("Remove the local saved session? This does not revoke the session at E-Trade.")) return;
+              void perform(async () => {
+                await request("/session/etrade", { confirm: true }, "DELETE");
+                const next = await request<Settings>("/wizard");
+                setSettings(next);
+                setRun(next.run);
+              });
+            }}>Forget saved session</button>}
+          </aside>}
+          {run.status === "import" && run.source === "manual" && !run.actions.includes("review") && <>
+            <p>Select the E-Trade Benefit History expanded workbook, the sell orders workbook, and any option exercise PDFs. RSU and ESPP confirmations are used as evidence; release PDFs are needed if Benefit History has no Restricted Stock sheet.</p>
+            <label htmlFor="broker-files">Choose XLSX and PDF exports</label>
+            <input id="broker-files" className="file-picker" type="file" multiple accept=".xlsx,.pdf"
+              disabled={pending} onChange={(event) => {
+                const chosen = Array.from(event.target.files ?? []);
+                event.target.value = "";
+                void perform(async () => {
+                  for (const file of chosen) setRun(await upload(run.id, file));
+                });
+              }} />
+          </>}
+          {run.status === "import" && run.source === "demo" &&
+            <p>Use synthetic Benefit History, sell orders and option confirmations. No network access is needed after setup.</p>}
+          {run.status === "import" && run.source === "existing" &&
+            <p>Use the workbooks and PDFs already stored in the input directory. No other imports are merged in.</p>}
+          {run.status === "import" && run.source !== "demo" && <>
               <h2>Recognized files</h2>
-              {!run.recognized.length && <p>No supported files were found. Add broker exports and start again, or try the demo.</p>}
+              {!run.recognized.length && <p>No supported files have been staged yet.</p>}
               {!!run.recognized.length && <ul className="files">{run.recognized.map((file) => <li key={file}>{file}</li>)}</ul>}
               {!!run.ignored.length && <details><summary>Ignored items <span className="count">{run.ignored.length}</span></summary>
                 <ul className="files">{run.ignored.map(({ file, reason }) => <li key={file}>{file}<small>{reason}</small></li>)}</ul>
               </details>}
-            </>)}
+          </>}
           <div className="actions">
             {run.actions.includes("preview") && <button className="primary" disabled={pending || (run.source === "existing" && !run.recognized.length)}
               onClick={() => action("preview")}>Calculate preview</button>}
             {run.actions.includes("review") && <button className="primary" disabled={pending} onClick={() => action("review")}>Return to review</button>}
+            {run.actions.includes("login") && <button className="primary" disabled={pending} onClick={() => action("login")}>Sign in to E-Trade</button>}
+            {run.actions.includes("use_saved") && <button disabled={pending} onClick={() => action("use_saved")}>Use saved session</button>}
+            {run.actions.includes("cancel") && <button disabled={pending} onClick={() => action("cancel")}>Cancel at next safe point</button>}
             {run.status === "failed" && <button className="primary" disabled={pending} onClick={() => action("retry")}>Retry</button>}
+            {run.source === "etrade" && run.error && !inProgress && <button disabled={pending} onClick={() => {
+              if (!window.confirm("Discard this import’s staged downloads and switch to manual import?")) return;
+              void perform(async () => {
+                await request(`/runs/${run.id}/actions`, { action: "discard" });
+                setRun(null);
+                setRun(await request<Run>("/runs", { source: "manual", year: run.year }));
+              });
+            }}>Switch to manual import</button>}
             {!inProgress && <button disabled={pending} onClick={() => action("discard")}>Back to tax year</button>}
           </div>
         </section>}
