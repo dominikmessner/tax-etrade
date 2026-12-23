@@ -104,7 +104,9 @@ def _check_workbook_covers_pdfs(events: list[StockEvent], excel_path: Path, rsu_
         )
 
 
-def load_options_stock_events(options_dir: Path = Path("input/options")) -> list[StockEvent]:
+def load_options_stock_events(
+    options_dir: Path = Path("input/options"), *, required_through_year: int | None = None
+) -> list[StockEvent]:
     """
     Convert options exercise confirmations into StockEvent objects.
 
@@ -113,7 +115,7 @@ def load_options_stock_events(options_dir: Path = Path("input/options")) -> list
     """
     events: list[StockEvent] = []
 
-    for ex in load_options_events(options_dir):
+    for ex in load_options_events(options_dir, required_through_year=required_through_year):
         source_doc = ex.source_path or (options_dir / ex.source_file).as_posix()
         events.append(
             StockEvent(
@@ -143,11 +145,15 @@ def load_options_stock_events(options_dir: Path = Path("input/options")) -> list
     return events
 
 
-def load_all_events(input_dir: Path = DEFAULT_INPUT_DIR) -> list[StockEvent]:
+def load_all_events(
+    input_dir: Path = DEFAULT_INPUT_DIR, *, required_options_through_year: int | None = None
+) -> list[StockEvent]:
     """Load every supported event type found under ``input_dir``."""
     return (
         load_espp_events_from_excel(input_dir / ESPP_FILE)
         + load_orders_from_excel(input_dir / ORDERS_FILE)
         + load_rsu_events_for(input_dir)
-        + load_options_stock_events(input_dir / OPTIONS_DIR)
+        + load_options_stock_events(
+            input_dir / OPTIONS_DIR, required_through_year=required_options_through_year
+        )
     )

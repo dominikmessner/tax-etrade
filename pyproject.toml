@@ -12,6 +12,7 @@ requires-python = ">=3.10"
 keywords = ["tax", "austria", "espp", "rsu", "capital-gains", "kest"]
 dependencies = [
     "certifi>=2024.0.0",
+    "fastapi>=0.115",
     "jinja2>=3.1.6",
     "openpyxl>=3.1.5",
     "pandas>=2.3.3",
@@ -20,11 +21,13 @@ dependencies = [
     # Used directly to merge the bundle PDFs (also a pdfplumber dependency)
     "pypdfium2>=4.30.0",
     "requests>=2.32.5",
+    "uvicorn>=0.34",
 ]
 
 [project.optional-dependencies]
 dev = [
     "hypothesis>=6.100",
+    "httpx>=0.28",
     "mypy>=1.14.0",
     "pandas-stubs>=2.2.0",
     "pre-commit>=4.0.0",
@@ -37,6 +40,7 @@ dev = [
 # CLI entry points (installed as global commands)
 tax-engine = "tax_engine.cli_main:main"
 tax-demo = "tax_engine.cli_demo:main"
+tax-ui = "tax_engine.web.launcher:main"
 tax-login = "tax_engine.etrade_login:main"
 tax-download = "tax_engine.download_all:main"
 tax-download-espp = "tax_engine.etrade_download_espp:main"
