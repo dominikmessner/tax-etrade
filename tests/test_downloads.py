@@ -658,7 +658,7 @@ class TestLogin:
         monkeypatch.setattr(
             etrade_login,
             "wait_for_login",
-            lambda page, _section, _ready, _timeout: page.logs_in,
+            lambda page, _section, _ready, _timeout, *, checkpoint=None: page.logs_in,
         )
         return path
 
