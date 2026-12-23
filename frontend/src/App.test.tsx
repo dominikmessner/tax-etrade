@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { App } from "./App";
 import type { Report, Run } from "./api";
@@ -23,10 +23,13 @@ const report: Report = {
   symbol: "DEMO", date_range: ["2020-11-27", "2021-11-15"], excluded: 1, fx_pending: false,
   opening_shares: "20", opening_average_eur: "40.0000", gains: "165.20", losses: "-36.00",
   net: "129.20", display: { gains: "165.20", losses: "-36.00", net: "129.20" },
+  filing: { gains: "165,20", losses: "-36,00" }, missing_confirmations: [],
   earlier: [], transactions: [{
-    date: "2021-02-15", type: "SELL", shares: "4.5", price_eur: "32.0000",
+    id: 1, date: "2021-02-15", type: "SELL", shares: "4.5", price_eur: "32.0000",
+    price_usd: "40", rate: "0.8", proceeds_eur: "144.0000", average_before: "40.0000",
+    realized: "-36.0000", acquisitions: [],
     source: { file: "orders/orders.xlsx", sheet: "Orders", rows: [3] },
-    confirmation: null, warnings: [], fx_pending: false,
+    confirmation: null, warnings: [], evidence_number: "", fx_pending: false,
   }],
 };
 
@@ -73,7 +76,7 @@ test("uses the 2021 demo, reviews source references and confirms the exact resul
   fireEvent.click(screen.getByRole("button", { name: "Confirm review" }));
   expect(await screen.findByText("129.20 EUR")).toBeTruthy();
   await waitFor(() => expect(scrollTo).toHaveBeenCalledWith(0, 0));
-  expect(screen.getByText("-36.00 EUR")).toBeTruthy();
+  expect(screen.getByDisplayValue("-36,00")).toBeTruthy();
 });
 
 test("resumes an existing-file import on refresh without starting another job", async () => {
@@ -90,7 +93,7 @@ test("resumes an existing-file import on refresh without starting another job", 
 });
 
 test("shows provisional rows in Results and sends Recalculate through preview", async () => {
-  const results = { ...demo, source: "existing", status: "results", actions: ["preview", "review", "discard"] };
+  const results = { ...demo, source: "existing", status: "results", actions: ["preview", "review", "discard", "export"] };
   const warning = "The ECB has not yet published the exchange rate for this date. This amount is provisional.";
   const provisionalReport = { ...report, fx_pending: true,
     transactions: [{ ...report.transactions[0], fx_pending: true, warnings: [warning] }] };
@@ -102,7 +105,8 @@ test("shows provisional rows in Results and sends Recalculate through preview", 
   vi.stubGlobal("fetch", fetchMock);
   render(<App />);
   expect((await screen.findByRole("note")).textContent).toMatch(/some amounts are provisional/i);
-  expect(screen.getByText(warning)).toBeTruthy();
+  expect(within(screen.getByRole("table", { name: "Sales" })).getByText(warning)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Prepare exports" })).toBeTruthy();
   expect(fetchMock.mock.calls.map(([path]) => path)).toEqual(["/api/wizard", "/api/runs/demo-run/report"]);
   fireEvent.click(screen.getByRole("button", { name: "Recalculate" }));
   expect(await screen.findByRole("button", { name: "Confirm review" })).toBeTruthy();
@@ -140,7 +144,7 @@ test("allows the current year and labels it as provisional on Year and Results",
   expect(screen.getByRole("note").textContent).toContain("only covers transactions to date");
   fireEvent.click(screen.getByRole("button", { name: "Use existing files" }));
   expect(await screen.findByRole("heading", { name: "Capital gains and losses" })).toBeTruthy();
-  expect(screen.getByRole("note").textContent).toContain("Provisional");
+  expect(screen.getByText("Provisional").parentElement?.textContent).toContain("only covers transactions to date");
   expect(fetchMock).toHaveBeenCalledWith("/api/runs", expect.objectContaining({
     body: JSON.stringify({ source: "existing", year: 2026 }),
   }));

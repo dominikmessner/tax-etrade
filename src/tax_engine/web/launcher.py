@@ -36,6 +36,7 @@ class WizardServer(Server):
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-dir", type=Path, default=Path("input"))
+    parser.add_argument("--output-dir", type=Path, default=Path("output"))
     parser.add_argument("--frontend", type=Path, default=Path("frontend/dist"))
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args(argv)
@@ -54,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
             token=token,
             input_dir=args.input_dir,
             frontend=args.frontend,
+            output_dir=args.output_dir,
             quit_server=lambda: setattr(server, "should_exit", True),
         )
         config = uvicorn.Config(

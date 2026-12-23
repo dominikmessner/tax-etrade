@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 from ..domain.calculator import CalculationResult
-from ..domain.models import ProcessedEvent, TaxEngineState, YearlyTaxSummary
+from ..domain.models import EventType, ProcessedEvent, TaxEngineState, YearlyTaxSummary
 from ..evidence.index import EvidenceIndex, index_transactions, relevant_events
 
 
@@ -17,6 +17,19 @@ class TaxYearReport:
     summaries: tuple[YearlyTaxSummary, ...]
     evidence: EvidenceIndex | None
     notice: str = ""
+
+    def sale_acquisition_rows(self) -> dict[int, tuple[int, ...]]:
+        """Ledger row indices contributing to each sale's moving average."""
+        acquisitions: list[int] = []
+        sales: dict[int, tuple[int, ...]] = {}
+        for index, row in enumerate(self.supporting_transactions + self.transactions):
+            if row.event.event_type is EventType.SELL:
+                sales[index] = tuple(acquisitions)
+            else:
+                acquisitions.append(index)
+            if row.total_shares_after == 0:
+                acquisitions.clear()
+        return sales
 
 
 def build_year_report(

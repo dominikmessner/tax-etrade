@@ -55,6 +55,17 @@ dt { @apply text-sm font-medium; }
 dd { @apply text-xl font-bold tabular-nums; }
 .result-values { @apply my-4 max-w-xl divide-y; border-color: #d6e1e0; }
 .result-values div { @apply flex flex-wrap items-baseline justify-between gap-x-3 py-3; }
+.filing-field { @apply my-3 max-w-3xl rounded-lg border px-4 py-2; border-color: #d6e1e0; }
+.filing-field label { @apply mt-1; }
+.filing-field input { @apply font-mono tabular-nums; }
+.sale { @apply mx-2 p-2; }
+.sale-amount { @apply font-mono tabular-nums; }
+.source-details { @apply break-all; }
+.check-label { @apply flex items-center gap-2; }
+.check-label input { @apply size-4; }
+a { @apply underline underline-offset-2; color: #14554e; }
+.download { @apply inline-block rounded-md border px-3 py-2 font-semibold; border-color: #6b8080; }
+code { overflow-wrap: anywhere; }
 table { @apply w-full border-collapse text-left text-sm; }
 :is(th, td) { @apply border-t px-3 py-2 align-top; border-color: #d6e1e0; overflow-wrap: anywhere; }
 .num { @apply text-right tabular-nums; }
