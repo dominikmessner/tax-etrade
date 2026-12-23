@@ -48,7 +48,10 @@ and does not change the workbook.
 broker's session. Automated access may be restricted by E-Trade's terms.
 
 Frontend checks: `npm --prefix frontend test` and
-`npm --prefix frontend run build`.
+`npm --prefix frontend run build`. Vite writes the production client to
+`src/tax_engine/web/dist/`; rebuild after changing frontend sources.
+Run `uv build` after the frontend build to produce the wheel and downloadable
+source archive (including both desktop launchers) in `dist/`.
 
 After the client build and Chromium installation, run the browser test and
 optionally capture the synthetic demo:
