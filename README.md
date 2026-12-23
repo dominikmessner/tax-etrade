@@ -4,13 +4,49 @@ Calculates capital gains tax using the Austrian moving average cost basis method
 
 > ⚠️ **DISCLAIMER**: This software is provided "as is", without warranty of any kind. **Use at your own risk.** The calculations are based on my understanding of Austrian tax law and may contain errors. This tool is not a substitute for professional tax advice. Always verify the results with a qualified tax advisor (Steuerberater) before filing your tax return. The author(s) assume no liability for any financial losses, penalties, or other damages arising from the use of this software.
 
+## Local tax filing wizard (opt-in)
+
+The browser wizard guides you through one Austrian tax year for one security. It runs
+on your computer, does not file a return, and can prepare the report and supporting
+evidence as PDFs, CSV and ZIP. **Try the demo** uses synthetic 2021 records and works
+offline after installation; real runs default to the last completed year.
+
+- Download and extract the bundled `tax_engine-*.tar.gz` distribution (built by CI
+  under **Actions → CI → tax-engine-distributions**). Use this archive, not GitHub's
+  automatically generated **Download ZIP**, for the prebuilt wizard.
+- Install Python 3.10 or newer and make it available in your terminal. On first run,
+  the launchers set up `.venv` and download dependencies and Playwright Chromium.
+  Chromium is required for demo records, reports and E-Trade login; on Linux,
+  install the browser's system dependencies if Playwright reports they are missing.
+- From the extracted folder, on macOS or Linux run
+  `./run_tax_engine.command --wizard`; on Windows Command Prompt run
+  `run_tax_engine.bat --wizard`. Without `--wizard`, both launchers still open the
+  CLI menu, including all-years calculation. If your browser does not open, copy the
+  one-time address displayed in the terminal or add `--no-browser` after `--wizard`.
+  Keep that address private.
+- Alternatively, install the bundled wheel in a virtual environment with
+  `python -m pip install <wheel-file>`, then run `playwright install chromium` and
+  `tax-ui` from the folder where you keep your tax data. Node.js is not needed for
+  either packaged distribution.
+
+The wizard reads existing records from `input/`. Manual imports and wizard downloads
+are staged temporarily; exports are saved to timestamped folders in `output/filings/`
+(demo: `output/demo/`). Keep these files private. To remove saved brokerage sign-in
+data, use **Forget saved E-Trade session** or delete `input/etrade_session.json`.
+Use **Quit** to stop the local server. The command-line tools are still available:
+`tax-engine` calculates all years; `tax-engine --year 2025` creates a single-year bundle.
+
+For a raw checkout, build or refresh the wizard with Node.js 24:
+`npm --prefix frontend ci` followed by `npm --prefix frontend run build`.
+See the [wizard development guide](docs/LOCAL_WEB_UI_DEVELOPMENT.md) for tests.
+
 ## Easy Start (Mac Users)
 
 If you are not a developer, you can simply use the provided script:
 
 1.  **Download the entire project** as a ZIP from GitHub (click "Code" → "Download ZIP") and extract it.
 2.  Double-click the `run_tax_engine.command` file inside the extracted folder.
-3.  It will automatically set up Python, install dependencies, and open a menu.
+3.  With Python already installed, it sets up the environment, installs dependencies, and opens a menu.
 4.  Follow the menu options to Login, Download Data, and Calculate Tax.
 
 *Note: The first time you run it, you might need to right-click and select "Open" if macOS warns about an unidentified developer, or allow it in System Settings.*
@@ -21,7 +57,7 @@ If you are not a developer, you can simply use the provided script:
 
 1.  **Download the entire project** as a ZIP from GitHub (click "Code" → "Download ZIP") and extract it.
 2.  Double-click the `run_tax_engine.bat` file inside the extracted folder.
-3.  It will automatically set up Python, install dependencies, and open a menu.
+3.  With Python already installed, it sets up the environment, installs dependencies, and opens a menu.
 4.  Follow the menu options to Login, Download Data, and Calculate Tax.
 
 ## Easy Start (Linux Users)
@@ -34,7 +70,7 @@ If you are not a developer, you can use the same script as Mac users:
     chmod +x run_tax_engine.command
     ./run_tax_engine.command
     ```
-3.  It will automatically set up Python, install dependencies, and open a menu.
+3.  With Python already installed, it sets up the environment, installs dependencies, and opens a menu.
 4.  Follow the menu options to Login, Download Data, and Calculate Tax.
 
 ## Easy Start (Devcontainer)

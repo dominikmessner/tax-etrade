@@ -7,7 +7,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
 
 jobs:
   test:
@@ -45,6 +44,49 @@ jobs:
         if: matrix.python-version == '3.12'
         run: uv run playwright install --with-deps chromium
 
+      - uses: actions/setup-node@v4
+        if: matrix.python-version == '3.12'
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Test and build the wizard client
+        if: matrix.python-version == '3.12'
+        run: |
+          npm --prefix frontend ci
+          npm --prefix frontend test
+          npm --prefix frontend run build
+
       - name: Run end-to-end filing demo
         if: matrix.python-version == '3.12'
         run: uv run pytest -m e2e
+
+      - name: Build downloadable source archive and wheel
+        if: matrix.python-version == '3.12'
+        run: uv build
+
+      - name: Smoke-test distributions without Node.js
+        if: matrix.python-version == '3.12'
+        env:
+          SMOKE_ROOT: ${{ runner.temp }}/tax-engine-package-test
+        run: |
+          ci_python="$PWD/.venv/bin/python"
+          smoke="$PWD/tests/smoke_wizard_package.py"
+          mkdir -p "$SMOKE_ROOT/source"
+          tar -xzf dist/*.tar.gz -C "$SMOKE_ROOT/source" --strip-components=1
+          "$ci_python" -m venv "$SMOKE_ROOT/wheel"
+          "$SMOKE_ROOT/wheel/bin/python" -m pip install dist/*.whl
+          "$ci_python" -m venv "$SMOKE_ROOT/source/.venv"
+          cd "$SMOKE_ROOT"
+          PATH="$PWD/wheel/bin" wheel/bin/python "$smoke"
+          cd source
+          PATH="$PWD/.venv/bin" .venv/bin/python setup_launcher.py
+          PATH="$PWD/.venv/bin" .venv/bin/python "$smoke"
+          PATH="$PWD/.venv/bin:/usr/bin:/bin" TERM=xterm ./run_tax_engine.command <<<6
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.python-version == '3.12'
+        with:
+          name: tax-engine-distributions
+          path: dist/
