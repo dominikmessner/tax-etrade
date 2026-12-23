@@ -5,6 +5,7 @@ import secrets
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, redirect_stdout
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date
 from functools import partial
@@ -32,8 +33,9 @@ from ..integrations.etrade.common import (
 from ..integrations.etrade.login import login
 from ..models import InputDataError
 from ..workflow import NoYearData, RateResolutionError
+from .exports import Exports, prepare_exports
 from .imports import STEPS, download_step, safe_filename, stage_file
-from .preview import MAX_FILE_SIZE, Manifest, build_preview, inspect_inputs
+from .preview import MAX_FILE_SIZE, Manifest, Preview, build_preview, inspect_inputs
 
 SESSION_SECONDS = 60 * 60
 IDLE_SECONDS = 20 * 60
@@ -46,6 +48,7 @@ AVAILABLE = {
     "uploading": (),
     "login": ("cancel",),
     "downloading": ("cancel",),
+    "exporting": (),
     "failed": ("retry", "discard"),
     "review": ("confirm", "back_to_import", "discard"),
     "results": ("review", "discard"),
@@ -72,7 +75,10 @@ class Action(BaseModel):
         "login",
         "use_saved",
         "cancel",
+        "export",
+        "retry_export",
     ]
+    fetch_confirmations: bool = False
 
 
 class Forget(BaseModel):
@@ -106,9 +112,15 @@ class Run:
     saved_session: bool = False
     upload_count: int = 0
     uploaded_bytes: int = 0
+    preview: Preview | None = None
+    exports: Exports | None = None
+    export_failed: bool = False
+    fetch_confirmations: bool = False
 
     def inbox(self, fallback: Path) -> Path:
-        return Path(self.staging.name) / "input" if self.staging else fallback
+        if self.staging is not None and self.source in {"manual", "etrade"}:
+            return Path(self.staging.name) / "input"
+        return fallback
 
     def reset_broker_progress(self) -> None:
         self.progress = {step: {"state": "pending", "done": None, "total": None} for step in STEPS}
@@ -119,12 +131,17 @@ class Run:
     def actions(self) -> tuple[str, ...]:
         if self.status == "import" and self.report is not None:
             return ("review", "discard")
-        if self.status == "results" and self.report and self.report.get("fx_pending"):
-            return ("preview", *AVAILABLE["results"])
         if self.status == "import" and self.source == "etrade" and not self.broker_ready:
             return ("login", "discard") if self.needs_login else ("login", "use_saved", "discard")
         if self.status == "import" and self.source == "manual" and not self.manifest.recognized:
             return ("discard",)
+        if self.status == "results":
+            recalculate = ("preview",) if self.report and self.report.get("fx_pending") else ()
+            if self.export_failed:
+                return (*recalculate, "review", "discard", "retry_export")
+            if self.exports is None:
+                return (*recalculate, "review", "discard", "export")
+            return (*recalculate, *AVAILABLE["results"])
         return AVAILABLE[self.status]
 
     def snapshot(self) -> dict[str, object]:
@@ -141,6 +158,13 @@ class Run:
             "error": self.error,
             "progress": [{"step": STEPS[k], **v} for k, v in self.progress.items()],
             "saved_session": self.saved_session,
+            "export": {
+                "location": str(self.exports.directory) if self.exports else None,
+                "complete": self.exports.complete if self.exports else False,
+                "artifacts": sorted(self.exports.artifacts) if self.exports else [],
+                "warnings": self.exports.warnings if self.exports else [],
+                "failed": self.export_failed,
+            },
         }
 
 
@@ -248,6 +272,7 @@ def create_app(
     input_dir: Path,
     frontend: Path,
     quit_server: Callable[[], None] = lambda: None,
+    output_dir: Path = Path("output"),
 ) -> FastAPI:
     cookie = f"tax_ui_session_{host.rpartition(':')[2]}"
     session = LocalSession(token)
@@ -411,16 +436,45 @@ def create_app(
                 current.status = "import"
             elif stage in {"login", "download"}:
                 await broker_work(current, stage)
+            elif stage == "export":
+                assert current.preview is not None
+                exports = current.exports
+                if exports is None:
+                    exports = await asyncio.to_thread(
+                        Exports.create, output_dir, current.year, current.source == "demo"
+                    )
+                else:
+                    exports = deepcopy(exports)
+                fetch_session = (
+                    session_file
+                    if current.fetch_confirmations
+                    and current.source != "demo"
+                    and not input_dir.is_symlink()
+                    and not session_file.is_symlink()
+                    else None
+                )
+                await asyncio.to_thread(
+                    quiet_call,
+                    partial(prepare_exports, current.preview, exports, current.year, fetch_session),
+                )
+                current.exports = exports
+                current.fetch_confirmations = False
+                current.report = current.preview.as_dict()
+                current.export_failed = not exports.complete
+                current.status = "results"
             else:
                 if stage == "preview_retry" and current.source == "existing":
                     current.manifest = await asyncio.to_thread(inspect_inputs, input_dir)
-                current.report = await asyncio.to_thread(
+                assert current.staging is not None
+                current.preview = await asyncio.to_thread(
                     build_preview,
                     current.year,
                     current.source == "demo",
                     current.inbox(input_dir),
                     current.manifest,
+                    Path(current.staging.name) / "reviewed",
                 )
+                current.report = current.preview.as_dict()
                 current.status = "review"
         except DownloadCancelled:
             current.status = "import"
@@ -433,6 +487,10 @@ def create_app(
                 "Sign-in did not finish or the session expired. Sign in again or try manual import.",
             )
         except Exception as exc:
+            if stage == "export":
+                current.status = "results"
+                current.export_failed = True
+                return
             current.failed_stage = stage
             current.error = (
                 error(
@@ -451,6 +509,8 @@ def create_app(
         current.status = {"scan": "scanning", "login": "login", "download": "downloading"}.get(
             stage, "working"
         )
+        if stage == "export":
+            current.status = "exporting"
         current.error = None
         current.cancel.clear()
         job = asyncio.create_task(work(current, stage))
@@ -476,8 +536,7 @@ def create_app(
                 ),
             )
         run = Run(data.source, year)
-        if data.source in {"manual", "etrade"}:
-            run.staging = TemporaryDirectory(prefix="tax-ui-import-")
+        run.staging = TemporaryDirectory(prefix="tax-ui-import-")
         if data.source == "etrade":
             run.reset_broker_progress()
             run.saved_session = saved_session()
@@ -561,12 +620,20 @@ def create_app(
             return current.snapshot()
         if data.action in {"login", "use_saved"}:
             start_work(current, "login" if data.action == "login" else "download")
+        if data.action in {"export", "retry_export"}:
+            if data.action == "export":
+                current.fetch_confirmations = data.fetch_confirmations and current.source != "demo"
+            start_work(current, "export")
         if data.action in {"preview", "retry"}:
             stage = "preview" if data.action == "preview" else current.failed_stage
             if stage == "preview" and (data.action == "retry" or current.status == "results"):
                 stage = "preview_retry"
             if current.status == "results":
                 current.report = None
+                current.preview = None
+                current.exports = None
+                current.export_failed = False
+                current.fetch_confirmations = False
             start_work(current, stage)
         elif data.action == "confirm":
             current.status = "results"
@@ -617,6 +684,21 @@ def create_app(
         if current.report is None:
             raise HTTPException(409, error("report_not_ready", "Calculate a preview first."))
         return current.report
+
+    @app.get("/api/runs/{run_id}/artifacts/{key}")
+    async def artifact(run_id: str, key: str) -> FileResponse:
+        current = find_run(run_id)
+        exports = current.exports
+        path = exports.artifacts.get(key) if exports else None
+        if (
+            path is None
+            or exports is None
+            or not path.is_file()
+            or not path.resolve().is_relative_to(exports.directory)
+            or path.resolve() != path
+        ):
+            raise HTTPException(404, error("artifact_not_found", "This export is not available."))
+        return FileResponse(path, filename=path.name)
 
     @app.post("/api/quit", status_code=204)
     async def quit_wizard() -> Response:

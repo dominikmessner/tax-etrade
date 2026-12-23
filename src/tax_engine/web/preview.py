@@ -5,14 +5,15 @@ from decimal import Decimal
 from fnmatch import fnmatch
 from os import devnull
 from pathlib import Path
-from shutil import copyfile
-from tempfile import TemporaryDirectory
+from shutil import copyfile, rmtree
 
 from ..demo_inputs import NOTICE, create_demo_inputs, demo_rates
+from ..domain.calculator import CalculationResult
+from ..evidence.confirmations import missing_confirmations
 from ..integrations.ecb_rates import ECBRateFetcher
 from ..loaders import ESPP_CONFIRMATIONS_DIR, ESPP_FILE, OPTIONS_DIR, ORDERS_FILE, RSU_DIR
 from ..models import ProcessedEvent, SourceReference, StockEvent
-from ..reporting.year_report import build_year_report
+from ..reporting.year_report import TaxYearReport, build_year_report
 from ..workflow import calculate_year, load_inputs, select_year
 
 MAX_FILE_SIZE = 100 * 1024 * 1024
@@ -128,7 +129,15 @@ def _row_warnings(path: Path, event: StockEvent) -> list[str]:
     return warnings
 
 
-def _row(path: Path, pe: ProcessedEvent, provisional_dates: set[date]) -> dict[str, object]:
+def _row(
+    path: Path,
+    pe: ProcessedEvent,
+    report: TaxYearReport,
+    index: int,
+    acquisitions: tuple[int, ...],
+    numbered: bool,
+    provisional_dates: set[date],
+) -> dict[str, object]:
     event = pe.event
     refs = event.evidence
     warnings = _row_warnings(path, event)
@@ -139,50 +148,61 @@ def _row(path: Path, pe: ProcessedEvent, provisional_dates: set[date]) -> dict[s
             "This amount uses the last published rate and is provisional."
         )
     return {
+        "id": index,
         "date": event.event_date.isoformat(),
         "type": event.event_type.value,
         "shares": str(event.shares),
         "price_eur": str(event.price_eur),
+        "price_usd": str(event.price_usd),
+        "proceeds_eur": str(event.total_value_eur),
+        "rate": str(event.resolved_fx_rate),
+        "average_before": str(pe.avg_cost_eur_before),
+        "realized": str(pe.realized_gain_loss),
+        "acquisitions": acquisitions,
         "source": _reference(path, refs.original if refs else None),
         "confirmation": _reference(path, refs.confirmation if refs else None),
+        "evidence_number": report.evidence.number_for(pe) if numbered and report.evidence else "",
         "warnings": warnings,
         "fx_pending": fx_pending,
     }
 
 
-def build_preview(year: int, demo: bool, root: Path, manifest: Manifest) -> dict[str, object]:
-    # Legacy parsers print diagnostic paths and values for CLI users.
-    with TemporaryDirectory(prefix="tax-ui-") as directory, open(devnull, "w") as quiet:
-        path = Path(directory) / "input"
-        with redirect_stdout(quiet):
-            if demo:
-                create_demo_inputs(path)
-            else:
-                path.mkdir()
-                _stage(root, path, manifest)
-            today = date.today()
-            cutoff = today if year == today.year else None
-            inputs = select_year(
-                load_inputs(path, year, require_readable_options=True), year, through=cutoff
-            )
-            rates = PreviewRates(demo)
-            result = calculate_year(inputs, year, rates)
-            notice = NOTICE if demo else PROVISIONAL_NOTICE if cutoff else ""
-            if rates.provisional_dates:
-                notice = " ".join(filter(None, (notice, FX_NOTICE)))
-            report = build_year_report(result, year, with_evidence=True, notice=notice)
+@dataclass
+class Preview:
+    result: CalculationResult
+    report: TaxYearReport
+    path: Path
+    excluded: int
+    provisional_dates: set[date]
+    numbered: bool = False
 
+    def as_dict(self) -> dict[str, object]:
+        report = self.report
         summary = report.summaries[0]
         rows = report.supporting_transactions + report.transactions
-        symbol = next((pe.event.symbol for pe in result.transactions if pe.event.symbol), None)
+        symbol = next((pe.event.symbol for pe in self.result.transactions if pe.event.symbol), None)
+        missing = missing_confirmations(list(self.result.transactions), summary.year)
+        acquisitions = report.sale_acquisition_rows()
+        serialized = [
+            _row(
+                self.path,
+                row,
+                report,
+                index,
+                acquisitions.get(index, ()),
+                self.numbered,
+                self.provisional_dates,
+            )
+            for index, row in enumerate(rows)
+        ]
         return {
             "symbol": symbol,
             "date_range": [
                 rows[0].event.event_date.isoformat(),
                 rows[-1].event.event_date.isoformat(),
             ],
-            "excluded": inputs.excluded,
-            "fx_pending": bool(rates.provisional_dates),
+            "excluded": self.excluded,
+            "fx_pending": bool(self.provisional_dates),
             "opening_shares": str(report.opening.total_shares),
             "opening_average_eur": str(report.opening.avg_cost_eur),
             "gains": str(summary.total_gains),
@@ -193,10 +213,38 @@ def build_preview(year: int, demo: bool, root: Path, manifest: Manifest) -> dict
                 "losses": f"{summary.total_losses:.2f}",
                 "net": f"{summary.net_gain_loss:.2f}",
             },
-            "earlier": [
-                _row(path, row, rates.provisional_dates) for row in report.supporting_transactions
+            "filing": {
+                "gains": f"{summary.total_gains:.2f}".replace(".", ","),
+                "losses": f"{summary.total_losses:.2f}".replace(".", ","),
+            },
+            "missing_confirmations": [
+                {"date": event.event_date.isoformat(), "type": event.event_type.value}
+                for event in missing
             ],
-            "transactions": [
-                _row(path, row, rates.provisional_dates) for row in report.transactions
-            ],
+            "earlier": serialized[: len(report.supporting_transactions)],
+            "transactions": serialized[len(report.supporting_transactions) :],
         }
+
+
+def build_preview(year: int, demo: bool, root: Path, manifest: Manifest, path: Path) -> Preview:
+    # Legacy parsers print diagnostic paths and values for CLI users.
+    with open(devnull, "w") as quiet, redirect_stdout(quiet):
+        if path.exists():
+            rmtree(path)
+        if demo:
+            create_demo_inputs(path)
+        else:
+            path.mkdir()
+            _stage(root, path, manifest)
+        today = date.today()
+        cutoff = today if year == today.year else None
+        inputs = select_year(
+            load_inputs(path, year, require_readable_options=True), year, through=cutoff
+        )
+        rates = PreviewRates(demo)
+        result = calculate_year(inputs, year, rates)
+        notice = NOTICE if demo else PROVISIONAL_NOTICE if cutoff else ""
+        if rates.provisional_dates:
+            notice = " ".join(filter(None, (notice, FX_NOTICE)))
+        report = build_year_report(result, year, with_evidence=True, notice=notice)
+        return Preview(result, report, path, inputs.excluded, rates.provisional_dates)

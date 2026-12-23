@@ -5,6 +5,7 @@ from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -14,8 +15,10 @@ from tax_engine.cli_main import main as cli_main
 from tax_engine.demo_inputs import create_demo_inputs, demo_rates
 from tax_engine.integrations.ecb_rates import ECBRateFetcher, RateQuotes
 from tax_engine.integrations.etrade.common import SessionError
+from tax_engine.loaders import ESPP_CONFIRMATIONS_DIR
 from tax_engine.models import EventType, StockEvent
 from tax_engine.web import app as web
+from tax_engine.web import exports as web_exports
 from tax_engine.web import imports as web_imports
 from tax_engine.web.preview import MAX_FILE_SIZE, _row_warnings, inspect_inputs
 from tax_engine.workflow import load_inputs
@@ -28,7 +31,13 @@ TOKEN = "test-only-token"
 
 def client(tmp_path: Path) -> TestClient:
     return TestClient(
-        web.create_app(host=HOST, token=TOKEN, input_dir=tmp_path / "input", frontend=tmp_path),
+        web.create_app(
+            host=HOST,
+            token=TOKEN,
+            input_dir=tmp_path / "input",
+            frontend=tmp_path,
+            output_dir=tmp_path / "output",
+        ),
         base_url=ORIGIN,
     )
 
@@ -112,10 +121,10 @@ def test_run_defaults_and_authoritative_transitions(tmp_path: Path, monkeypatch)
     ready = Event()
     finish = Event()
 
-    def slow_preview(*_args) -> dict:
+    def slow_preview(*_args) -> SimpleNamespace:
         ready.set()
         assert finish.wait(5)
-        return {"gains": "23.45"}
+        return SimpleNamespace(as_dict=lambda: {"gains": "23.45"})
 
     monkeypatch.setattr(web, "build_preview", slow_preview)
     with client(tmp_path) as api:
@@ -185,12 +194,10 @@ def test_manual_upload_rejects_renamed_duplicate_rsu_pdf(tmp_path: Path, monkeyp
 
 
 def test_retry_refreshes_existing_inputs(tmp_path: Path, monkeypatch) -> None:
-    from types import SimpleNamespace
-
-    def preview(year, demo, root, manifest, *workspace):
+    def preview(year, demo, root, manifest, workspace):
         if Path("orders/orders.xlsx") not in manifest.recognized:
             raise ValueError("Cannot sell shares without recorded holdings")
-        return SimpleNamespace(as_dict=lambda: {}) if workspace else {}
+        return SimpleNamespace(as_dict=dict)
 
     monkeypatch.setattr(web, "build_preview", preview)
     with client(tmp_path) as api:
@@ -267,6 +274,54 @@ def test_manifest_only_includes_supported_files(tmp_path: Path) -> None:
     assert "100 MiB" in ignored["options/large.pdf"]
 
 
+def test_partial_exports_keep_registered_files_and_require_explicit_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        web, "build_preview", lambda *_: SimpleNamespace(as_dict=lambda: {"net": "0"})
+    )
+    sessions = []
+
+    def generate(preview, exports, year, session_file):
+        sessions.append(session_file)
+        exports.attempts += 1
+        path = exports.directory / ("report.pdf" if exports.attempts == 1 else "bundle.zip")
+        path.write_text(str(year))
+        exports.artifacts["report" if exports.attempts == 1 else "zip"] = path
+        exports.complete = exports.attempts > 1
+
+    monkeypatch.setattr(web, "prepare_exports", generate)
+    with client(tmp_path) as api:
+        authorize(api)
+        run = start(api, "demo")
+        url = f"/api/runs/{run['id']}"
+        assert act(api, url, "export").status_code == 409
+        assert act(api, url, "preview").status_code == 200
+        wait_for(api, url, "review")
+        assert act(api, url, "confirm").status_code == 200
+        assert (
+            api.post(
+                url + "/actions",
+                json={"action": "export", "fetch_confirmations": True},
+                headers=HEADERS,
+            ).status_code
+            == 200
+        )
+        state = wait_for(api, url, "results")
+        assert state["export"]["failed"]
+        assert state["export"]["artifacts"] == ["report"]
+        assert api.get(url + "/artifacts/report").text == "2021"
+        assert api.get(url + "/artifacts/zip").status_code == 404
+        assert api.get(url + "/artifacts/etrade_session.json").status_code == 404
+        assert act(api, url, "retry_export").status_code == 200
+        final = wait_for(api, url, "results")
+        assert final["export"]["complete"]
+        assert final["export"]["location"] == state["export"]["location"]
+        assert final["export"]["artifacts"] == ["report", "zip"]
+        assert sessions == [None, None]
+        assert act(api, url, "discard").status_code == 200
+        assert api.get(url + "/artifacts/report").status_code == 404
+        assert Path(final["export"]["location"]).is_dir()
+
+
 def test_manual_upload_sniffs_workbook_and_never_reads_existing_input(tmp_path, monkeypatch):
     book = Workbook()
     book.active.append(["Execution Date", "Sold Qty.", "Execution Price"])
@@ -274,12 +329,12 @@ def test_manual_upload_sniffs_workbook_and_never_reads_existing_input(tmp_path, 
     book.save(contents)
     captured = []
 
-    def preview(year, demo, root, manifest):
+    def preview(year, demo, root, manifest, workspace):
         captured.append(root)
         assert root != tmp_path / "input"
         assert tuple(path.as_posix() for path in manifest.recognized) == ("orders/orders.xlsx",)
         assert (root / "orders/orders.xlsx").read_bytes() == contents.getvalue()
-        return {"gains": "0"}
+        return SimpleNamespace(as_dict=lambda: {"gains": "0"})
 
     monkeypatch.setattr(web, "build_preview", preview)
     with client(tmp_path) as api:
@@ -505,6 +560,81 @@ def test_recalculate_reads_published_rates_and_requires_review(tmp_path: Path, m
         assert not any("exchange rate" in warning for warning in sale["warnings"])
         assert updated["display"]["net"] == "129.20"
         assert "preview" not in act(api, url, "confirm").json()["actions"]
+
+
+@pytest.mark.e2e
+def test_recalculate_stages_original_inputs_without_reusing_prior_export(
+    tmp_path: Path, monkeypatch
+) -> None:
+    path = tmp_path / "input"
+    create_demo_inputs(path)
+    confirmation = ESPP_CONFIRMATIONS_DIR / "ESPP_Confirmation_2021-05-28_102.pdf"
+    pdf = (path / confirmation).read_bytes()
+    (path / confirmation).unlink()
+    sale_day = date(2021, 11, 15)
+    rates = demo_rates(list({event.event_date for event in load_inputs(path, 2021)}))
+    published_rate = rates.pop(sale_day)
+    rates[date(2021, 11, 12)] = Decimal("0.80")
+    monkeypatch.setattr(ECBRateFetcher, "_rate_cache", {})
+    monkeypatch.setattr(
+        ECBRateFetcher,
+        "_fetch_rates_for_period",
+        lambda start, end: {day: rate for day, rate in rates.items() if start <= day <= end},
+    )
+    monkeypatch.setattr(web_exports, "login", lambda *_: None)
+
+    def download(_dates, reviewed, *, session_file):
+        destination = reviewed / confirmation
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes(pdf)
+
+    monkeypatch.setattr(web_exports, "download_missing", download)
+    with client(tmp_path) as api:
+        authorize(api)
+        run = api.post("/api/runs", json={"source": "existing", "year": 2021}, headers=HEADERS)
+        url = f"/api/runs/{run.json()['id']}"
+        wait_for(api, url, "import")
+        assert act(api, url, "preview").status_code == 200
+        wait_for(api, url, "review")
+        assert act(api, url, "confirm").status_code == 200
+        assert (
+            api.post(
+                url + "/actions",
+                json={"action": "export", "fetch_confirmations": True},
+                headers=HEADERS,
+            ).status_code
+            == 200
+        )
+        exported = wait_for(api, url, "results")["export"]
+        assert exported["complete"]
+        original_zip = next(Path(exported["location"]).rglob("*.zip"))
+        original_bytes = original_zip.read_bytes()
+
+        def purchase_confirmation() -> dict | None:
+            report = api.get(url + "/report").json()
+            return next(row for row in report["transactions"] if row["type"] == "BUY")[
+                "confirmation"
+            ]
+
+        assert purchase_confirmation() == {
+            "file": confirmation.as_posix(),
+            "sheet": None,
+            "rows": [],
+        }
+        rates[sale_day] = published_rate
+        assert api.get("/api/wizard").json()["run"]["export"] == exported
+        assert act(api, url, "preview").json()["status"] == "working"
+        assert wait_for(api, url, "review")["export"]["location"] is None
+        assert purchase_confirmation() is None
+        assert api.get(url + "/artifacts/zip").status_code == 404
+        assert act(api, url, "export").status_code == 409
+        assert act(api, url, "confirm").status_code == 200
+        assert act(api, url, "export").status_code == 200
+        reexported = wait_for(api, url, "results")["export"]
+        assert reexported["complete"]
+        assert reexported["location"] != exported["location"]
+        assert original_zip.read_bytes() == original_bytes
+        assert purchase_confirmation() is None
 
 
 @pytest.mark.e2e
