@@ -10,14 +10,15 @@ from collections.abc import Callable
 from datetime import date, datetime
 from pathlib import Path
 
-from .domain.calculator import calculate
+from .domain.calculator import CalculationResult
 from .evidence import EvidenceIndex
-from .integrations.ecb_rates import RateProvider, resolve_fx_rates
+from .integrations.ecb_rates import RateProvider
 from .models import ProcessedEvent, StockEvent
 from .reporting.bundle import BundleResult, write_bundle
 from .reporting.console import print_ledger, print_tax_summary
 from .reporting.pdf import write_pdf
 from .reporting.year_report import build_year_report
+from .workflow import NoYearData, calculate_year, select_year
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -111,35 +112,24 @@ def run_report(
     ``before_bundle`` runs after the calculation and before the documents are
     numbered, when a bundle is built; it may point events at better evidence.
     """
-    all_years = sorted({e.event_date.year for e in events})
-    # When filing a single year, drop everything after it. Processing is
-    # chronological, so later transactions cannot change that year's result - but a
-    # problem in newer data (a sale that looks larger than the holding, say) would
-    # otherwise abort a run for a year that is already closed.
-    if year is not None:
-        cutoff = date(year, 12, 31)
-        dropped = [e for e in events if e.event_date > cutoff]
-        events = [e for e in events if e.event_date <= cutoff]
-        if dropped:
-            print(
-                f"Ignoring {len(dropped)} transaction(s) after {cutoff.isoformat()} "
-                f"(not relevant to tax year {year})."
-            )
+    selected = select_year(events, year)
+    if year is not None and selected.excluded:
+        print(
+            f"Ignoring {selected.excluded} transaction(s) after {date(year, 12, 31).isoformat()} "
+            f"(not relevant to tax year {year})."
+        )
 
     try:
-        calculation = calculate(resolve_fx_rates(events, rate_provider))
-    except ValueError as exc:
-        print(f"Error: {exc}")
-        return EXIT_ERROR
-    years = {summary.year for summary in calculation.summaries}
-
-    if year is not None and year not in years:
-        available_years = sorted(set(years) | set(all_years))
+        calculation: CalculationResult = calculate_year(selected, year, rate_provider)
+    except NoYearData as exc:
         print(f"\nError: No data found for year {year}")
-        if available_years:
-            print(f"Available years: {', '.join(map(str, available_years))}")
+        if exc.available_years:
+            print(f"Available years: {', '.join(map(str, exc.available_years))}")
         else:
             print("No tax data available (no transactions processed)")
+        return EXIT_ERROR
+    except ValueError as exc:
+        print(f"Error: {exc}")
         return EXIT_ERROR
 
     if build_the_bundle and year is not None and before_bundle is not None:

@@ -1,0 +1,69 @@
+"""Run the opt-in tax wizard from a local checkout."""
+
+import argparse
+import asyncio
+import secrets
+import socket
+import sys
+import webbrowser
+from pathlib import Path
+
+import uvicorn
+from uvicorn.server import Server
+
+from .app import create_app
+
+
+class WizardServer(Server):
+    def __init__(self, config: uvicorn.Config, url: str, no_browser: bool) -> None:
+        super().__init__(config)
+        self.url = url
+        self.no_browser = no_browser
+
+    async def startup(self, sockets: list[socket.socket] | None = None) -> None:
+        await super().startup(sockets=sockets)
+        if not self.started:
+            return
+        if self.no_browser:
+            print(f"Open this one-time address in your browser: {self.url}")
+        elif not await asyncio.to_thread(webbrowser.open, self.url):
+            print(
+                "Could not open your browser. Run tax-ui --no-browser in an interactive terminal."
+            )
+            self.should_exit = True
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input-dir", type=Path, default=Path("input"))
+    parser.add_argument("--frontend", type=Path, default=Path("frontend/dist"))
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args(argv)
+    if not (args.frontend / "index.html").is_file():
+        parser.error("Frontend build not found. Run npm ci and npm run build in frontend/.")
+    if args.no_browser and not sys.stdout.isatty():
+        parser.error("--no-browser needs an interactive terminal for the one-time address.")
+
+    token = secrets.token_urlsafe(32)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        host = f"127.0.0.1:{port}"
+        app = create_app(
+            host=host,
+            token=token,
+            input_dir=args.input_dir,
+            frontend=args.frontend,
+            quit_server=lambda: setattr(server, "should_exit", True),
+        )
+        config = uvicorn.Config(
+            app,
+            host="127.0.0.1",
+            port=port,
+            access_log=False,
+            proxy_headers=False,
+            ws="none",
+        )
+        server = WizardServer(config, f"http://{host}/#token={token}", args.no_browser)
+        server.run(sockets=[sock])
+    return 0

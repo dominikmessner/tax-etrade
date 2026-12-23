@@ -20,6 +20,12 @@ from ..domain.models import InputDataError, StockEvent
 RateProvider = Callable[[list[date]], dict[date, Decimal]]
 
 
+class RateQuotes(dict[date, Decimal]):
+    def __init__(self) -> None:
+        super().__init__()
+        self.provisional_dates: set[date] = set()
+
+
 class ECBRateFetcher:
     """
     Fetches USD/EUR exchange rates from the European Central Bank.
@@ -104,31 +110,33 @@ class ECBRateFetcher:
         available_dates = sorted([d for d in rates if d <= target_date], reverse=True)
         if available_dates:
             closest_date = available_dates[0]
-            # Cache this lookup for the target date too
-            cls._rate_cache[target_date] = rates[closest_date]
             return rates[closest_date]
 
         raise ValueError(f"No ECB rate available for or before {target_date}")
 
     @classmethod
-    def get_rates_bulk(cls, dates: list[date]) -> dict[date, Decimal]:
+    def get_rates_bulk(cls, dates: list[date], *, check_publication: bool = False) -> RateQuotes:
         """
         Fetch rates for multiple dates efficiently in a single API call.
 
-        Returns a dict mapping each requested date to its rate.
+        With check_publication, flag requested dates newer than the latest
+        observation, looking ahead to distinguish historical holidays.
         """
+        result = RateQuotes()
         if not dates:
-            return {}
+            return result
 
         min_date = min(dates) - timedelta(days=cls.LOOKBACK_DAYS)
         max_date = max(dates)
+        if check_publication:
+            lookahead = max(0, min(cls.LOOKBACK_DAYS, (date.today() - max_date).days))
+            max_date += timedelta(days=lookahead)
 
         # Fetch all rates in range
         rates = cls._fetch_rates_for_period(min_date, max_date)
         cls._rate_cache.update(rates)
 
         # Map each requested date to its rate (or nearest previous)
-        result = {}
         sorted_available = sorted(rates.keys())
 
         for target_date in dates:
@@ -139,7 +147,8 @@ class ECBRateFetcher:
                 for d in reversed(sorted_available):
                     if d <= target_date:
                         result[target_date] = rates[d]
-                        cls._rate_cache[target_date] = rates[d]
+                        if check_publication and target_date > sorted_available[-1]:
+                            result.provisional_dates.add(target_date)
                         break
                 else:
                     raise ValueError(f"No ECB rate available for or before {target_date}")
