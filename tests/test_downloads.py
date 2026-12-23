@@ -194,6 +194,9 @@ class FakePage:
     def wait_for(self, timeout: int) -> None:
         pass
 
+    def is_visible(self) -> bool:
+        return False
+
     def storage_state(self, path: str) -> None:
         self.saved_to = path
 
@@ -219,6 +222,19 @@ class TestWaitForRelogin:
         etrade_common.wait_for_relogin(page, "orders", _ready)
         assert page.url.endswith("orders")
         assert page.saved_to == str(etrade_common.SESSION_FILE)
+
+    def test_login_landing_on_another_page_opens_section(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(etrade_common, "RELOGIN_SETTLE_SECONDS", 0)
+        page: Any = FakePage(
+            [
+                "https://us.etrade.com/etx/pxy/login",
+                "https://us.etrade.com/etx/pxy/portfolios/positions",
+            ]
+        )
+        assert etrade_common.wait_for_login(page, "benefitHistory", _ready, 60)
+        assert page.url.endswith("benefitHistory")
 
     def test_times_out_without_login(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(etrade_common, "RELOGIN_TIMEOUT_SECONDS", 0)
@@ -516,6 +532,11 @@ class TestLogin:
         path = tmp_path / "etrade_session.json"
         path.write_text("{}")  # an old, possibly flagged session
         monkeypatch.setattr("tax_engine.integrations.etrade.login.SESSION_FILE", path)
+        monkeypatch.setattr(
+            etrade_login,
+            "wait_for_login",
+            lambda page, _section, _ready, _timeout: page.logs_in,
+        )
         return path
 
     def test_starts_without_the_saved_session(

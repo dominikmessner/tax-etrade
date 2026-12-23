@@ -134,11 +134,37 @@ def wait_for_relogin(page: Page, section: str, ready: Callable[[Page], Locator])
         "\n*** E-Trade logged the session out. Please log in again in the browser window "
         f"(waiting up to {RELOGIN_TIMEOUT_SECONDS // 60} minutes). ***"
     )
+    if not wait_for_login(page, section, ready, RELOGIN_TIMEOUT_SECONDS):
+        raise SessionError(
+            f"No login within {RELOGIN_TIMEOUT_SECONDS // 60} minutes. "
+            "Please run tax-login and retry."
+        )
+    page.context.storage_state(path=str(SESSION_FILE))
+    print("Login detected, resuming download.")
+
+
+def wait_for_login(
+    page: Page, section: str, ready: Callable[[Page], Locator], timeout_seconds: float
+) -> bool:
+    """
+    Wait until the user has logged in in ``page``, then open ``section`` and wait
+    for ``ready(page)``. Return False if that does not happen within
+    ``timeout_seconds``.
+
+    After login E-Trade lands on whatever page it chooses (overview, portfolio,
+    a notice), not necessarily the one we asked for, so we watch for the URL to
+    leave the login screen and settle, then navigate to ``section`` ourselves.
+    """
     url = STOCKPLAN_BASE_URL + section
-    deadline = time.monotonic() + RELOGIN_TIMEOUT_SECONDS
+    deadline = time.monotonic() + timeout_seconds
     last_url = ""
     settled_since = time.monotonic()
     while time.monotonic() < deadline:
+        try:
+            if ready(page).is_visible():
+                return True
+        except PlaywrightError:
+            pass
         page.wait_for_timeout(1000)
         current = page.url
         if "login" in current or current != last_url:
@@ -148,7 +174,8 @@ def wait_for_relogin(page: Page, section: str, ready: Callable[[Page], Locator])
         if time.monotonic() - settled_since < RELOGIN_SETTLE_SECONDS:
             continue
         try:
-            page.goto(url)
+            if section not in page.url:
+                page.goto(url)
             page.wait_for_url(
                 lambda u: section in u and "login" not in u, timeout=PAGE_LOAD_TIMEOUT_MS
             )
@@ -157,12 +184,8 @@ def wait_for_relogin(page: Page, section: str, ready: Callable[[Page], Locator])
             # Not really logged in yet (or bounced again): keep waiting.
             last_url = ""
             continue
-        page.context.storage_state(path=str(SESSION_FILE))
-        print("Login detected, resuming download.")
-        return
-    raise SessionError(
-        f"No login within {RELOGIN_TIMEOUT_SECONDS // 60} minutes. Please run tax-login and retry."
-    )
+        return True
+    return False
 
 
 def wait_for_spinner(page: Page, timeout_ms: int = SPINNER_TIMEOUT_MS) -> None:

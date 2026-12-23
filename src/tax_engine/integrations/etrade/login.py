@@ -18,17 +18,18 @@ import time
 
 from playwright.sync_api import sync_playwright
 
-from .common import SESSION_FILE, STOCKPLAN_BASE_URL, SessionError
+from .common import SESSION_FILE, STOCKPLAN_BASE_URL, SessionError, wait_for_login
 
-TARGET_URL = STOCKPLAN_BASE_URL + "benefitHistory"
-LOGIN_TIMEOUT_MS = 300_000  # 5 minutes; MFA can take a while
+TARGET_SECTION = "benefitHistory"
+TARGET_URL = STOCKPLAN_BASE_URL + TARGET_SECTION
+LOGIN_TIMEOUT_SECONDS = 300  # 5 minutes; MFA can take a while
 
 
 def login() -> None:
     """
     Log in interactively and save the session to SESSION_FILE.
 
-    Raises SessionError if no login happens within LOGIN_TIMEOUT_MS; the saved
+    Raises SessionError if no login happens within LOGIN_TIMEOUT_SECONDS; the saved
     session is then left as it was.
     """
     with sync_playwright() as p:
@@ -76,18 +77,20 @@ def login() -> None:
         print(f"Navigating to {TARGET_URL}")
         page.goto(TARGET_URL)
 
-        print("Please log in and open Benefit History in the browser window.")
-        # The Stock Plan URL can appear before the redirect to login.
-        try:
-            page.get_by_role("button", name="Download", exact=True).wait_for(
-                state="visible", timeout=LOGIN_TIMEOUT_MS
-            )
-        except Exception as e:
+        print("Please log in in the browser window.")
+        # After login E-Trade may land on any page; wait_for_login takes us on to
+        # Benefit History once the login screen is gone.
+        if not wait_for_login(
+            page,
+            TARGET_SECTION,
+            lambda p: p.get_by_role("button", name="Download", exact=True),
+            LOGIN_TIMEOUT_SECONDS,
+        ):
             browser.close()
             raise SessionError(
-                f"No login within {LOGIN_TIMEOUT_MS // 60_000} minutes or Benefit History "
+                f"No login within {LOGIN_TIMEOUT_SECONDS // 60} minutes or Benefit History "
                 f"did not load; {SESSION_FILE} was left unchanged."
-            ) from e
+            )
 
         print("Successfully on the Stock Plan page.")
 
